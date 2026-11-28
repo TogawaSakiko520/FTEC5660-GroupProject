@@ -1,0 +1,120 @@
+import { useEffect, useRef } from 'react';
+import Chart from 'chart.js/auto';
+import {
+  displayPublished, formatSigned, indicatorNames, monthLabel, publisherNames, seriesDefinitions,
+  type NoteDetail, type NoteFacts,
+} from '../domain.ts';
+
+export function SpreadChart({ facts, onReady }: { facts: NoteFacts; onReady?: () => void }) {
+  const canvas = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const line = facts.series === 'prices' ? '#087b67' : '#8b5eb4';
+    const chart = new Chart(canvas.current!, {
+      type: 'line',
+      data: {
+        labels: facts.trend.map(({ month }) => monthLabel(month).slice(0, 3)),
+        datasets: [{
+          label: 'Spread (pp)',
+          data: facts.trend.map(({ value }) => value === null ? null : Number(value)),
+          borderColor: line,
+          pointBackgroundColor: line,
+          pointBorderColor: '#ffffff',
+          pointBorderWidth: 2,
+          borderWidth: 2,
+          pointRadius: 5,
+          pointHoverRadius: 7,
+          tension: 0.15,
+          spanGaps: false,
+          segment: {
+            borderDash: ({ p0DataIndex, p1DataIndex }) => (
+              facts.trend[p0DataIndex].definition !== facts.trend[p1DataIndex].definition ? [5, 4] : undefined
+            ),
+          },
+        }],
+      },
+      options: {
+        animation: false,
+        responsive: true,
+        maintainAspectRatio: false,
+        plugins: { legend: { display: false } },
+        scales: {
+          x: { grid: { display: false }, ticks: { color: '#63738b' } },
+          y: {
+            grace: '20%',
+            grid: { color: (context) => context.tick.value === 0 ? '#a9b6c7' : '#e9edf2' },
+            ticks: { color: '#63738b' },
+            title: { display: true, text: 'Percentage points (pp)', color: '#63738b' },
+          },
+        },
+      },
+    });
+    onReady?.();
+    return () => chart.destroy();
+  }, [facts, onReady]);
+  const summary = facts.trend.map(({ month, value }) => (
+    monthLabel(month) + (value === null ? ', unavailable' : ', ' + formatSigned(value) + ' percentage points')
+  )).join('; ');
+  return <div className="chart-plot" data-report-chart>
+    <canvas ref={canvas} role="img" aria-label={summary} />
+  </div>;
+}
+
+export function KeyReadings({ facts, print = false }: { facts: NoteFacts; print?: boolean }) {
+  return <div className="readings">
+    {[facts.left, facts.right].map((entry) => <div key={entry.indicator} className="reading">
+      <span>{print ? entry.indicator + ' YoY' : <>{entry.indicator} <small>YoY</small></>}</span>
+      <strong>{formatSigned(entry.value)}%</strong>
+      <span className="reading-detail">{indicatorNames[entry.indicator]}</span>
+      <span className="reading-detail">{entry.definition}</span>
+    </div>)}
+    <div className="reading reading-spread">
+      <span>{seriesDefinitions[facts.series].formula}</span>
+      <strong>{print ? formatSigned(facts.gap) + ' pp' : <>{formatSigned(facts.gap)} <small>pp</small></>}</strong>
+      <span className="reading-detail">{facts.change !== null
+        ? formatSigned(facts.change) + ' pp from ' + monthLabel(facts.previousMonth)
+        : facts.definitionBreak ? 'Statistical definition changed' : 'Previous month unavailable'}</span>
+    </div>
+  </div>;
+}
+
+export function TrendSources({ facts }: { facts: NoteFacts }) {
+  const points = facts.trend.filter((point) => point.value !== null && point.sources?.length);
+  if (!points.length) return null;
+  return <ul className="trend-sources">
+    {points.map((point) => <li key={point.month}>
+      {monthLabel(point.month)} · {formatSigned(point.value!)} pp
+      {point.sources!.map(({ indicator, url }) => <a key={indicator} href={url} target="_blank" rel="noreferrer">{indicator}</a>)}
+    </li>)}
+  </ul>;
+}
+
+export function PrintableReport({ note }: { note: NoteDetail }) {
+  const ready = useRef<HTMLDivElement>(null);
+  const { facts, interpretation, approvedAt, number } = note.current;
+  function markReady() {
+    ready.current?.setAttribute('data-print-ready', 'true');
+  }
+  return <div className="print-report" ref={ready}>
+    <div className="print-kicker">CHINA MACRO FLASH NOTES</div>
+    <h1>{seriesDefinitions[note.series].title}</h1>
+    <p className="print-date">{monthLabel(note.month)} · Approved version {number}{note.mode === 'replay' ? ' · Historical replay' : ''}</p>
+    {approvedAt && <p className="print-approval">Approved {displayPublished(approvedAt)}</p>}
+    <h2>Key readings</h2>
+    <KeyReadings facts={facts} print />
+    <h2>Six-month spread</h2>
+    <SpreadChart facts={facts} onReady={markReady} />
+    <TrendSources facts={facts} />
+    <h2>Interpretation</h2>
+    <p className="print-approval">{interpretation.method}</p>
+    {interpretation.paragraphs.map((paragraph, index) => (
+      <p key={index}>{paragraph.text} <span className="print-references">[{paragraph.evidenceIds.join(', ')}]</span></p>
+    ))}
+    <h2>Sources</h2>
+    <ul className="print-sources">
+      {facts.evidence.map((source) => <li key={source.id}>
+        <strong>{source.id}</strong> — <a href={source.url}>{publisherNames[source.publisher]}</a>
+        <span> · {displayPublished(source.publishedAt)} · {source.locator}</span>
+      </li>)}
+    </ul>
+  </div>;
+}

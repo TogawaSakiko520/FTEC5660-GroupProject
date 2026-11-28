@@ -1,0 +1,130 @@
+import { existsSync, readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+import Fastify from 'fastify';
+import staticFiles from '@fastify/static';
+import { z, ZodError } from 'zod';
+import { paragraphsSchema } from './deepseek.ts';
+import { Exporter } from './exports.ts';
+import { replayArticles } from './sources.ts';
+import { Store, WorkflowError } from './store.ts';
+import { Workflow } from './workflow.ts';
+
+const idSchema = z.coerce.number().int().positive();
+const versionSchema = z.object({ versionId: idSchema, revision: idSchema });
+
+interface Options {
+  databaseUrl: string;
+  dev?: boolean;
+  scheduled?: boolean;
+  logger?: boolean;
+}
+
+export async function createApp(options: Options) {
+  const app = Fastify({ logger: options.logger ?? false });
+  const store = new Store(options.databaseUrl);
+  const workflow = new Workflow(store);
+  const exporter = new Exporter();
+  const months = [...new Set((await replayArticles()).map((article) => article.month))].sort().reverse();
+  let schedule: ReturnType<typeof setInterval> | undefined;
+  let closeVite: (() => Promise<void>) | undefined;
+
+  app.setErrorHandler((error, request, reply) => {
+    if (error instanceof ZodError) return reply.code(400).send({ error: 'Invalid request.' });
+    if (error instanceof WorkflowError) return reply.code(error.status).send({ error: error.message });
+    request.log.error({ err: error }, 'Request failed.');
+    return reply.code(500).send({ error: 'The request could not be completed.' });
+  });
+
+  app.addHook('onRequest', async (request, reply) => {
+    const origin = request.headers.origin;
+    if (request.method !== 'GET' && origin && origin !== 'http://' + request.headers.host) {
+      return reply.code(403).send({ error: 'Open the application directly on this computer.' });
+    }
+  });
+
+  app.get('/api/releases', async (request) => {
+    const { mode } = z.object({ mode: z.enum(['live', 'replay']).default('live') }).parse(request.query);
+    const [rows, checks] = await Promise.all([store.releases(mode), mode === 'live' ? store.checks() : []]);
+    return { rows, checks, checking: mode === 'live' && workflow.checking, replayMonths: months };
+  });
+
+  app.post('/api/checks', async () => workflow.check());
+
+  app.post('/api/replays', async (request) => {
+    const { month, step } = z.object({
+      month: z.string().refine((value) => months.includes(value)),
+      step: z.enum(['cpi-only', 'complete']).default('complete'),
+    }).parse(request.body);
+    return workflow.replay(month, step);
+  });
+
+  app.get('/api/notes/:id', async (request) => {
+    const { id } = z.object({ id: idSchema }).parse(request.params);
+    const { versionId } = z.object({ versionId: idSchema.optional() }).parse(request.query);
+    return store.note(id, versionId);
+  });
+
+  app.patch('/api/notes/:id', async (request) => {
+    const { id } = z.object({ id: idSchema }).parse(request.params);
+    const body = versionSchema.extend({ paragraphs: paragraphsSchema }).parse(request.body);
+    return store.review(id, body.versionId, body.revision, body.paragraphs);
+  });
+
+  app.post('/api/notes/:id/approve', async (request) => {
+    const { id } = z.object({ id: idSchema }).parse(request.params);
+    const { versionId, revision } = versionSchema.parse(request.body);
+    return store.review(id, versionId, revision);
+  });
+
+  app.get('/api/notes/:id/export', async (request, reply) => {
+    const { id } = z.object({ id: idSchema }).parse(request.params);
+    const { versionId, format } = z.object({ versionId: idSchema, format: z.enum(['pdf', 'markdown']) }).parse(request.query);
+    const note = await store.note(id, versionId);
+    if (!note.current.approvedAt) throw new WorkflowError(409, 'Approve this version before exporting it.');
+    const address = app.server.address();
+    if (!address || typeof address === 'string') throw new Error('The export server address is unavailable.');
+    const { body, type, name } = await exporter.render('http://127.0.0.1:' + address.port, note, format);
+    return reply.header('content-disposition', 'attachment; filename="' + name + '"').type(type).send(body);
+  });
+
+  if (options.dev) {
+    const { createServer } = await import('vite');
+    const vite = await createServer({ server: { middlewareMode: true, hmr: false }, appType: 'custom' });
+    closeVite = () => vite.close();
+    app.setNotFoundHandler(async (request, reply) => {
+      if (request.method !== 'GET' || request.url.startsWith('/api/')) return reply.code(404).send({ error: 'Not found.' });
+      const handled = await new Promise<boolean>((done) => {
+        reply.raw.once('finish', () => done(true));
+        vite.middlewares(request.raw, reply.raw, () => done(false));
+      });
+      if (handled) return reply.hijack();
+      const document = await vite.transformIndexHtml(request.url, readFileSync('index.html', 'utf8'));
+      return reply.type('text/html').send(document);
+    });
+  } else {
+    const root = resolve('dist/web');
+    if (!existsSync(root)) throw new Error('Web assets are missing. Run npm run build first.');
+    await app.register(staticFiles, { root });
+    app.setNotFoundHandler((request, reply) => (
+      request.method === 'GET' && /^\/print\/\d+\/\d+$/.test(request.url)
+        ? reply.sendFile('index.html') : reply.code(404).send({ error: 'Not found.' })
+    ));
+  }
+
+  app.addHook('onClose', async () => {
+    if (schedule) clearInterval(schedule);
+    await exporter.close();
+    await closeVite?.();
+    await store.pool.end();
+  });
+
+  if (options.scheduled !== false) {
+    app.addHook('onListen', () => {
+      const check = () => workflow.check().catch((err) => app.log.error({ err }, 'Source check failed.'));
+      void check();
+      schedule = setInterval(check, 5 * 60_000);
+      schedule.unref();
+    });
+  }
+  return app;
+}

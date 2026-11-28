@@ -1,0 +1,328 @@
+import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
+import { createRoot } from 'react-dom/client';
+import {
+  Activity, ArrowUpRight, BookOpen, ChartNoAxesCombined, Check, CircleAlert, Clock3,
+  Database, Download, FileText, LayoutDashboard, Play, RefreshCw,
+} from 'lucide-react';
+import {
+  displayPublished, formatSigned, monthLabel, publisherNames, seriesDefinitions,
+  type CheckResult, type Mode, type NoteDetail, type Paragraph, type ReleaseRow, type Series,
+} from '../domain.ts';
+import { KeyReadings, PrintableReport, SpreadChart, TrendSources } from './report.tsx';
+import './styles.css';
+
+type Page = 'releases' | 'sources';
+type RecentReleases = { rows: ReleaseRow[]; checks: CheckResult[]; checking: boolean; replayMonths: string[] };
+const emptyReleases: RecentReleases = { rows: [], checks: [], checking: false, replayMonths: ['2026-10', '2026-09', '2026-08'] };
+
+async function api<T>(path: string, request: { method?: string; body?: unknown } = {}): Promise<T> {
+  const result = await fetch(path, {
+    method: request.method,
+    headers: request.body === undefined ? undefined : { 'content-type': 'application/json' },
+    body: request.body === undefined ? undefined : JSON.stringify(request.body),
+  });
+  const data = await result.json();
+  if (!result.ok) throw new Error(data.error ?? 'The request could not be completed.');
+  return data;
+}
+
+function statusOf(row: ReleaseRow) {
+  return row.approved ? 'Approved' : row.noteId ? 'Ready for review' : 'Waiting for data';
+}
+
+function Status({ label }: { label: string }) {
+  const tone = label === 'Approved' || label === 'Connected' ? 'success' : label === 'Ready for review' ? 'review' : 'waiting';
+  return <span className={'status ' + tone}><i />{label}</span>;
+}
+
+function SeriesIcon({ series }: { series: Series }) {
+  return <span className={'series-icon ' + series}>
+    {series === 'prices' ? <ChartNoAxesCombined size={19} /> : <Database size={19} />}
+  </span>;
+}
+
+function SourceHealth({ checks }: { checks: CheckResult[] }) {
+  return <section className="panel source-panel">
+    <div className="panel-header"><div><h2>Official sources</h2><p>Last check and processing status</p></div></div>
+    {(['NBS', 'PBOC'] as const).map((publisher) => {
+      const check = checks.find((item) => item.publisher === publisher);
+      const url = publisher === 'NBS' ? 'https://www.stats.gov.cn/sj/zxfb/'
+        : 'https://www.pbc.gov.cn/diaochatongjisi/116219/116225/index.html';
+      return <div className="source-row" key={publisher}>
+        <div className="source-url">
+          <a href={url} target="_blank" rel="noreferrer">{publisherNames[publisher]} <ArrowUpRight size={15} /></a>
+          <Status label={!check ? 'Not checked' : check.errors.length ? 'Needs attention' : 'Connected'} />
+        </div>
+        {check && <p>{check.articles} relevant releases read · {displayPublished(check.checkedAt)}</p>}
+        {!!check?.errors.length && <details><summary>{check.errors.length} source issue{check.errors.length > 1 ? 's' : ''}</summary>
+          <ul>{check.errors.map((error) => <li key={error}>{error}</li>)}</ul>
+        </details>}
+      </div>;
+    })}
+  </section>;
+}
+
+function Review({ note, setNote, onBack, onChange }: {
+  note: NoteDetail; setNote: (note: NoteDetail) => void; onBack: () => void; onChange: () => Promise<void>;
+}) {
+  const { current } = note;
+  const { facts, interpretation } = current;
+  const [paragraphs, setParagraphs] = useState<Paragraph[]>(interpretation.paragraphs);
+  const [message, setMessage] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [selectedSource, setSelectedSource] = useState(facts.evidence[0].id);
+  const [exporting, setExporting] = useState('');
+  const source = facts.evidence.find((item) => item.id === selectedSource) ?? facts.evidence[0];
+  const currentVersion = note.history[0].id === current.id;
+  const editable = !current.approvedAt && currentVersion;
+  const dirty = JSON.stringify(paragraphs) !== JSON.stringify(interpretation.paragraphs);
+
+  async function openVersion(id: number) {
+    try {
+      const next = await api<NoteDetail>('/api/notes/' + note.id + '?versionId=' + id);
+      setNote(next);
+    } catch (error) { setMessage((error as Error).message); }
+  }
+
+  async function update(approve: boolean) {
+    setSaving(true);
+    setMessage('');
+    try {
+      const next = await api<NoteDetail>('/api/notes/' + note.id + (approve ? '/approve' : ''), {
+        method: approve ? 'POST' : 'PATCH',
+        body: { versionId: current.id, revision: current.revision, ...(approve ? {} : { paragraphs }) },
+      });
+      setNote(next);
+      await onChange();
+    } catch (error) { setMessage((error as Error).message); }
+    finally { setSaving(false); }
+  }
+
+  async function download(format: 'pdf' | 'markdown') {
+    setExporting(format);
+    setMessage('');
+    try {
+      const response = await fetch('/api/notes/' + note.id + '/export?versionId=' + current.id + '&format=' + format);
+      if (!response.ok) throw new Error((await response.json()).error);
+      const url = URL.createObjectURL(await response.blob());
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = /filename="([^"]+)"/.exec(response.headers.get('content-disposition') ?? '')?.[1] ?? 'flash-note';
+      link.click();
+      setTimeout(() => URL.revokeObjectURL(url), 1_000);
+    } catch (error) { setMessage((error as Error).message); }
+    finally { setExporting(''); }
+  }
+
+  return <>
+    <button type="button" className="back-link" onClick={onBack}>Release monitor</button>
+    <header className="page-title review-title">
+      <div><div className="caption"><SeriesIcon series={note.series} /> {monthLabel(note.month)}</div>
+        <h1>{seriesDefinitions[note.series].title}</h1></div>
+      <div className="action-row">
+        <select aria-label="Note version" value={current.id} onChange={(event) => void openVersion(Number(event.target.value))}>
+          {note.history.map((version) => <option key={version.id} value={version.id}>Version {version.number}{version.approvedAt ? ' · Approved' : ''}</option>)}
+        </select>
+        <Status label={current.approvedAt ? 'Approved' : currentVersion ? 'Ready for review' : 'Superseded'} />
+      </div>
+    </header>
+    {message && <div className="notice" role="alert"><CircleAlert size={18} />{message}</div>}
+    <div className="review-grid">
+      <section className="panel review-main">
+        <div className="panel-header"><div><h2>Key readings</h2><p>Official year-over-year rates and calculated spread</p></div></div>
+        <KeyReadings facts={facts} />
+        <div className="graph-section"><h3>Six-month spread</h3><SpreadChart facts={facts} />
+          <details className="trend-details"><summary>Trend data and sources</summary><TrendSources facts={facts} /></details>
+        </div>
+        <div className="interpretation">
+          <div className="interpretation-title"><h2>Interpretation</h2><span className="method">{interpretation.method}</span></div>
+          {paragraphs.map((paragraph, index) => <div className="paragraph" key={index}>
+            {editable ? <textarea aria-label={'Interpretation paragraph ' + (index + 1)} rows={3} maxLength={700} value={paragraph.text}
+              onChange={(event) => setParagraphs((all) => all.map((entry, position) => position === index ? { ...entry, text: event.target.value } : entry))} />
+              : <p>{paragraph.text}</p>}
+            <div className="evidence-tags">{paragraph.evidenceIds.map((id) => (
+              <button key={id} onClick={() => setSelectedSource(id)}>{id}</button>
+            ))}</div>
+          </div>)}
+          <div className="action-row review-actions">
+            {editable && <>
+              <button className="button secondary" disabled={!dirty || saving} onClick={() => void update(false)}>Save changes</button>
+              <button className="button primary" disabled={dirty || saving} onClick={() => void update(true)}><Check size={17} /> Approve version</button>
+            </>}
+            {current.approvedAt && <>
+              <button className="button secondary" disabled={!!exporting} onClick={() => void download('markdown')}>
+                <Download size={16} /> {exporting === 'markdown' ? 'Preparing Markdown…' : 'Download Markdown'}
+              </button>
+              <button className="button primary" disabled={!!exporting} onClick={() => void download('pdf')}>
+                <Download size={16} /> {exporting === 'pdf' ? 'Preparing PDF…' : 'Download PDF'}
+              </button>
+            </>}
+          </div>
+        </div>
+      </section>
+      <aside className="panel evidence-panel">
+        <div className="panel-header"><div><h2>Source evidence</h2><p>Original publication excerpts</p></div><BookOpen size={19} /></div>
+        <div className="evidence-tabs">
+          {facts.evidence.map(({ id }) => <button key={id} aria-pressed={source.id === id} onClick={() => setSelectedSource(id)}>{id}</button>)}
+        </div>
+        <div className="evidence-body">
+          <h3>{publisherNames[source.publisher]}</h3>
+          <p className="muted">{displayPublished(source.publishedAt)}</p>
+          <p className="evidence-locator">{source.locator}</p>
+          <blockquote lang="zh-CN">{source.excerpt}</blockquote>
+          <a className="source-original" href={source.url} target="_blank" rel="noreferrer">Open official release <ArrowUpRight size={16} /></a>
+        </div>
+      </aside>
+    </div>
+  </>;
+}
+
+function App() {
+  const [mode, setMode] = useState<Mode>('live');
+  const activeMode = useRef(mode);
+  const [page, setPage] = useState<Page>('releases');
+  const [recent, setRecent] = useState(emptyReleases);
+  const [note, setNote] = useState<NoteDetail | null>(null);
+  const [pending, setPending] = useState('');
+  const [message, setMessage] = useState('');
+  const [replayMonth, setReplayMonth] = useState('2026-10');
+
+  const load = useCallback(async () => {
+    const result = await api<RecentReleases>('/api/releases?mode=' + mode);
+    if (activeMode.current === mode) setRecent(result);
+  }, [mode]);
+
+  useEffect(() => {
+    const refresh = () => void load().catch((error) => setMessage(error.message));
+    refresh();
+    const refreshTimer = setInterval(refresh, 6_000);
+    return () => clearInterval(refreshTimer);
+  }, [load]);
+
+  function changeMode(next: Mode) {
+    if (next !== mode) {
+      activeMode.current = next;
+      setMode(next);
+      setRecent(emptyReleases);
+      setNote(null);
+      setMessage('');
+    }
+  }
+
+  async function runCheck() {
+    setPending('check');
+    setMessage('');
+    try {
+      await api('/api/checks', { method: 'POST' });
+      await load();
+    } catch (error) { setMessage((error as Error).message); }
+    finally { setPending(''); }
+  }
+
+  async function runReplay(event: { preventDefault(): void }, step: 'cpi-only' | 'complete') {
+    event.preventDefault();
+    setPending(step);
+    setMessage('');
+    try {
+      await api('/api/replays', { method: 'POST', body: { month: replayMonth, step } });
+      await load();
+    } catch (error) { setMessage((error as Error).message); }
+    finally { setPending(''); }
+  }
+
+  async function openNote(id: number) {
+    try {
+      setNote(await api<NoteDetail>('/api/notes/' + id));
+    } catch (error) { setMessage((error as Error).message); }
+  }
+
+  const checking = pending === 'check' || recent.checking;
+  return <div className="app">
+    <aside className="sidebar">
+      <div className="brand"><span className="brand-icon"><Activity size={24} /></span><div>Macro Flash <span>CHINA RESEARCH</span></div></div>
+      <nav aria-label="Main navigation">
+        <button aria-current={page === 'releases' ? 'page' : undefined} onClick={() => { setPage('releases'); setNote(null); }}><LayoutDashboard size={18} /> Release monitor</button>
+        <button aria-current={page === 'sources' ? 'page' : undefined} onClick={() => { setPage('sources'); setNote(null); changeMode('live'); }}><Database size={18} /> Source status</button>
+      </nav>
+      <div className="sidebar-footer"><span className="local-dot" /> Local workspace</div>
+    </aside>
+    <div className="application">
+      <div className="topbar"><span>Workspace <b>/</b> {note ? 'Note review' : page === 'releases' ? 'Release monitor' : 'Source status'}</span>
+        <span className="timezone"><Clock3 size={15} /> China time (UTC+8)</span></div>
+      <main className="workspace">
+        {note ? <Review key={note.current.id + ':' + note.current.revision + ':' + note.current.approvedAt} note={note}
+          setNote={setNote} onBack={() => setNote(null)} onChange={load} />
+          : <><header className="page-title">
+            <div><h1>{page === 'releases' ? 'Release monitor' : 'Source status'}</h1>
+              <p>{page === 'releases'
+                ? 'Track China macro releases and review English flash notes.'
+                : 'Review the latest connection and parsing results for each publisher.'}</p></div>
+            {mode === 'live' && <button className="button primary" disabled={checking} onClick={() => void runCheck()}>
+              <RefreshCw className={checking ? 'spin' : ''} size={16} /> {checking ? 'Checking sources…' : 'Check now'}
+            </button>}
+          </header>
+          {message && <div className="notice" role="alert"><CircleAlert size={18} /> {message}</div>}
+          {page === 'sources' ? <SourceHealth checks={recent.checks} />
+            : <>
+              <div className="workspace-toolbar">
+                <div className="segmented" aria-label="Data mode">
+                  <button aria-pressed={mode === 'live'} onClick={() => changeMode('live')}><span className="mode-dot" /> Live releases</button>
+                  <button aria-pressed={mode === 'replay'} onClick={() => changeMode('replay')}><Play size={14} /> Historical replay</button>
+                </div>
+                {mode === 'replay' ? <form className="replay-actions" onSubmit={(event) => void runReplay(event, 'complete')}>
+                  <select aria-label="Replay month" value={replayMonth} onChange={(event) => setReplayMonth(event.target.value)}>
+                    {recent.replayMonths.map((month) => <option key={month} value={month}>{monthLabel(month)}</option>)}
+                  </select>
+                  <button className="button secondary" type="button" disabled={!!pending} onClick={(event) => void runReplay(event, 'cpi-only')}>Load CPI first</button>
+                  <button className="button primary" type="submit" disabled={!!pending}><Play size={15} /> {pending === 'complete' ? 'Replaying…' : 'Run replay'}</button>
+                </form> : <span className="muted toolbar-meta">Checks every 5 minutes</span>}
+              </div>
+              <div className="summary-grid">
+                {(['prices', 'money'] as const).map((series) => {
+                  const row = recent.rows.find((entry) => entry.series === series);
+                  const ready = row?.noteId;
+                  return <section className="summary-card" key={series}>
+                    <div className="summary-top"><SeriesIcon series={series} /><Status label={row ? statusOf(row) : 'Waiting for data'} /></div>
+                    <h2>{series === 'prices' ? 'Price spread' : 'Money supply gap'}</h2>
+                    <div className="summary-reading">{row?.gap != null ? <>{formatSigned(row.gap)} <small>pp</small></> : '—'}</div>
+                    <div className="summary-bottom"><span>{seriesDefinitions[series].formula} · {row ? monthLabel(row.month) : 'Year over year'}</span>
+                      {!!ready && <button className="text-button" onClick={() => void openNote(ready)}>Review note</button>}</div>
+                  </section>;
+                })}
+              </div>
+              <section className="panel release-panel">
+                <div className="panel-header"><div><h2>{mode === 'live' ? 'Recent releases' : 'Replay releases'}</h2>
+                  <p>{recent.rows.length ? recent.rows.length + ' monthly release records' : 'Monthly price and money supply publications'}</p></div><FileText size={19} /></div>
+                {recent.rows.length ? <div className="table-scroll"><table>
+                  <thead><tr><th scope="col">Release</th><th scope="col">Reference month</th><th scope="col">Status</th><th scope="col"><span className="visually-hidden">Action</span></th></tr></thead>
+                  <tbody>{recent.rows.map((row) => <tr key={row.series + row.month}>
+                    <td><div className="table-release"><SeriesIcon series={row.series} /><div><strong>{seriesDefinitions[row.series].title}</strong>
+                      <span>{row.available.length ? row.available.join(' · ') + ' received' : 'Awaiting official readings'}</span></div></div></td>
+                    <td>{monthLabel(row.month)}</td>
+                    <td><Status label={statusOf(row)} /></td>
+                    <td>{row.noteId && <button className="button secondary compact" onClick={() => void openNote(row.noteId!)}>Open note</button>}</td>
+                  </tr>)}</tbody>
+                </table></div> : <div className="empty-state"><FileText size={25} /><strong>{mode === 'live' ? 'No releases recorded yet' : 'Choose a month to replay'}</strong>
+                  <p>{mode === 'live' ? 'Check the official sources or open historical replay to explore a completed release.' : 'Replay loads official snapshots without contacting data sources or DeepSeek.'}</p>
+                  {mode === 'live' && <button className="button secondary" onClick={() => changeMode('replay')}>Open historical replay</button>}
+                </div>}
+              </section>
+            </>}
+          </>}
+      </main>
+    </div>
+  </div>;
+}
+
+function PrintPage({ id, versionId }: { id: string; versionId: string }) {
+  const [note, setNote] = useState<NoteDetail | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => { void api<NoteDetail>('/api/notes/' + id + '?versionId=' + versionId).then(setNote).catch((failure) => setError(failure.message)); }, [id, versionId]);
+  if (error) return <p role="alert">{error}</p>;
+  return note?.current.approvedAt ? <PrintableReport note={note} /> : <p>Loading approved report…</p>;
+}
+
+const print = location.pathname.match(/^\/print\/(\d+)\/(\d+)$/);
+createRoot(document.getElementById('root')!).render(<StrictMode>
+  {print ? <PrintPage id={print[1]} versionId={print[2]} /> : <App />}
+</StrictMode>);
