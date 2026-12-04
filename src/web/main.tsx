@@ -5,7 +5,8 @@ import {
   Database, Download, FileText, LayoutDashboard, Play, RefreshCw,
 } from 'lucide-react';
 import {
-  displayPublished, formatSigned, monthLabel, publisherNames, seriesDefinitions,
+  analysisLead, displayPublished, formatSigned, methodLabel, monthLabel, paragraphLimit, publisherNames,
+  researchSections, seriesDefinitions, signalLabels,
   type CheckResult, type Mode, type NoteDetail, type Paragraph, type ReleaseRow, type Series,
 } from '../domain.ts';
 import { KeyReadings, PrintableReport, SpreadChart, TrendSources } from './report.tsx';
@@ -27,11 +28,11 @@ async function api<T>(path: string, request: { method?: string; body?: unknown }
 }
 
 function statusOf(row: ReleaseRow) {
-  return row.approved ? 'Approved' : row.noteId ? 'Ready for review' : 'Waiting for data';
+  return row.approved ? 'Approved' : row.noteId ? 'Research ready' : 'Waiting for data';
 }
 
 function Status({ label }: { label: string }) {
-  const tone = label === 'Approved' || label === 'Connected' ? 'success' : label === 'Ready for review' ? 'review' : 'waiting';
+  const tone = label === 'Approved' || label === 'Connected' ? 'success' : label === 'Research ready' ? 'review' : 'waiting';
   return <span className={'status ' + tone}><i />{label}</span>;
 }
 
@@ -57,6 +58,12 @@ function SourceHealth({ checks }: { checks: CheckResult[] }) {
         {!!check?.errors.length && <details><summary>{check.errors.length} source issue{check.errors.length > 1 ? 's' : ''}</summary>
           <ul>{check.errors.map((error) => <li key={error}>{error}</li>)}</ul>
         </details>}
+        {!!check?.activity?.length && <details open className="agent-activity"><summary>Agent tool activity</summary>
+          <ul>{check.activity.map((entry, index) => <li key={index}>
+            <code>{entry.tool}</code> · {monthLabel(entry.month)} · {displayPublished(entry.calledAt)}
+            <div>{entry.request} · {entry.result}{entry.sourceIds.length ? ' [' + entry.sourceIds.join(', ') + ']' : ''}</div>
+          </li>)}</ul>
+        </details>}
       </div>;
     })}
   </section>;
@@ -72,9 +79,10 @@ function Review({ note, setNote, onBack, onChange }: {
   const [saving, setSaving] = useState(false);
   const [selectedSource, setSelectedSource] = useState(facts.evidence[0].id);
   const [exporting, setExporting] = useState('');
+  const [editing, setEditing] = useState(false);
   const source = facts.evidence.find((item) => item.id === selectedSource) ?? facts.evidence[0];
   const currentVersion = note.history[0].id === current.id;
-  const editable = !current.approvedAt && currentVersion;
+  const canEdit = !current.approvedAt && currentVersion;
   const dirty = JSON.stringify(paragraphs) !== JSON.stringify(interpretation.paragraphs);
 
   async function openVersion(id: number) {
@@ -102,7 +110,8 @@ function Review({ note, setNote, onBack, onChange }: {
     setExporting(format);
     setMessage('');
     try {
-      const response = await fetch('/api/notes/' + note.id + '/export?versionId=' + current.id + '&format=' + format);
+      const response = await fetch('/api/notes/' + note.id + '/export?versionId=' + current.id
+        + '&revision=' + current.revision + '&format=' + format);
       if (!response.ok) throw new Error((await response.json()).error);
       const url = URL.createObjectURL(await response.blob());
       const link = document.createElement('a');
@@ -119,11 +128,21 @@ function Review({ note, setNote, onBack, onChange }: {
     <header className="page-title review-title">
       <div><div className="caption"><SeriesIcon series={note.series} /> {monthLabel(note.month)}</div>
         <h1>{seriesDefinitions[note.series].title}</h1></div>
-      <div className="action-row">
-        <select aria-label="Note version" value={current.id} onChange={(event) => void openVersion(Number(event.target.value))}>
-          {note.history.map((version) => <option key={version.id} value={version.id}>Version {version.number}{version.approvedAt ? ' · Approved' : ''}</option>)}
-        </select>
-        <Status label={current.approvedAt ? 'Approved' : currentVersion ? 'Ready for review' : 'Superseded'} />
+      <div className="research-actions">
+        <div className="action-row">
+          <select aria-label="Note version" value={current.id} onChange={(event) => void openVersion(Number(event.target.value))}>
+            {note.history.map((version) => <option key={version.id} value={version.id}>Version {version.number}{version.approvedAt ? ' · Approved' : ''}</option>)}
+          </select>
+          <Status label={current.approvedAt ? 'Approved' : currentVersion ? 'Research ready' : 'Superseded'} />
+        </div>
+        <div className="action-row">
+          <button className="button primary" disabled={!!exporting} onClick={() => void download('markdown')}>
+            <Download size={16} /> {exporting === 'markdown' ? 'Preparing Markdown…' : 'Download Markdown'}
+          </button>
+          <button className="button secondary" disabled={!!exporting} onClick={() => void download('pdf')}>
+            <Download size={16} /> {exporting === 'pdf' ? 'Preparing PDF…' : 'Download PDF'}
+          </button>
+        </div>
       </div>
     </header>
     {message && <div className="notice" role="alert"><CircleAlert size={18} />{message}</div>}
@@ -131,13 +150,19 @@ function Review({ note, setNote, onBack, onChange }: {
       <section className="panel review-main">
         <div className="panel-header"><div><h2>Key readings</h2><p>Official year-over-year rates and calculated spread</p></div></div>
         <KeyReadings facts={facts} />
+        {facts.signal && <p className="rule-signal" title={facts.signal.summary}>
+          <strong>Rule signal</strong> · {signalLabels[facts.signal.code]}
+        </p>}
         <div className="graph-section"><h3>Six-month spread</h3><SpreadChart facts={facts} />
           <details className="trend-details"><summary>Trend data and sources</summary><TrendSources facts={facts} /></details>
         </div>
         <div className="interpretation">
-          <div className="interpretation-title"><h2>Interpretation</h2><span className="method">{interpretation.method}</span></div>
+          <div className="interpretation-title"><h2>Interpretation</h2>
+            <span className="method" title={interpretation.fallbackReason}>{methodLabel(interpretation.method)}</span></div>
           {paragraphs.map((paragraph, index) => <div className="paragraph" key={index}>
-            {editable ? <textarea aria-label={'Interpretation paragraph ' + (index + 1)} rows={3} maxLength={700} value={paragraph.text}
+            {interpretation.format === 'research' && <h3>{researchSections[index]}</h3>}
+            {interpretation.format === 'research' && index === 0 && <p className="assessment-lead">{analysisLead(facts)}</p>}
+            {editing ? <textarea aria-label={'Interpretation paragraph ' + (index + 1)} rows={4} maxLength={paragraphLimit} value={paragraph.text}
               onChange={(event) => setParagraphs((all) => all.map((entry, position) => position === index ? { ...entry, text: event.target.value } : entry))} />
               : <p>{paragraph.text}</p>}
             <div className="evidence-tags">{paragraph.evidenceIds.map((id) => (
@@ -145,19 +170,16 @@ function Review({ note, setNote, onBack, onChange }: {
             ))}</div>
           </div>)}
           <div className="action-row review-actions">
-            {editable && <>
-              <button className="button secondary" disabled={!dirty || saving} onClick={() => void update(false)}>Save changes</button>
-              <button className="button primary" disabled={dirty || saving} onClick={() => void update(true)}><Check size={17} /> Approve version</button>
-            </>}
-            {current.approvedAt && <>
-              <button className="button secondary" disabled={!!exporting} onClick={() => void download('markdown')}>
-                <Download size={16} /> {exporting === 'markdown' ? 'Preparing Markdown…' : 'Download Markdown'}
-              </button>
-              <button className="button primary" disabled={!!exporting} onClick={() => void download('pdf')}>
-                <Download size={16} /> {exporting === 'pdf' ? 'Preparing PDF…' : 'Download PDF'}
-              </button>
-            </>}
+            {canEdit && (editing ? <>
+              <button className="button primary" disabled={!dirty || saving} onClick={() => void update(false)}>Save changes</button>
+              <button className="button secondary" disabled={saving}
+                onClick={() => { setParagraphs(interpretation.paragraphs); setEditing(false); }}>Cancel</button>
+            </> : <>
+              <button className="button secondary" onClick={() => setEditing(true)}>Edit interpretation</button>
+              <button className="button secondary" disabled={saving} onClick={() => void update(true)}><Check size={17} /> Approve version</button>
+            </>)}
           </div>
+          {dirty && <p className="muted">Downloads use the saved version.</p>}
         </div>
       </section>
       <aside className="panel evidence-panel">
@@ -169,9 +191,20 @@ function Review({ note, setNote, onBack, onChange }: {
           <h3>{publisherNames[source.publisher]}</h3>
           <p className="muted">{displayPublished(source.publishedAt)}</p>
           <p className="evidence-locator">{source.locator}</p>
+          {source.summary && <p className="evidence-locator">{source.summary}</p>}
           <blockquote lang="zh-CN">{source.excerpt}</blockquote>
           <a className="source-original" href={source.url} target="_blank" rel="noreferrer">Open official release <ArrowUpRight size={16} /></a>
         </div>
+        {!!interpretation.figureChecks?.some(({ status }) => status !== 'located') && <details open className="figure-checks">
+          <summary>Figure checks</summary>
+          <ul>{interpretation.figureChecks.filter(({ status }) => status !== 'located').map((entry, index) => <li key={index}>
+            {facts.evidence.some(({ id }) => id === entry.evidenceId)
+              ? <button type="button" onClick={() => setSelectedSource(entry.evidenceId)}>{entry.evidenceId}</button>
+              : <strong>{entry.evidenceId}</strong>}
+            {' '}{entry.status === 'corrected' ? entry.draftValue + ' corrected to ' + entry.value
+              : entry.draftValue + ' · Source not located'}
+          </li>)}</ul>
+        </details>}
       </aside>
     </div>
   </>;
@@ -247,7 +280,7 @@ function App() {
       <div className="sidebar-footer"><span className="local-dot" /> Local workspace</div>
     </aside>
     <div className="application">
-      <div className="topbar"><span>Workspace <b>/</b> {note ? 'Note review' : page === 'releases' ? 'Release monitor' : 'Source status'}</span>
+      <div className="topbar"><span>Workspace <b>/</b> {note ? 'Research note' : page === 'releases' ? 'Release monitor' : 'Source status'}</span>
         <span className="timezone"><Clock3 size={15} /> China time (UTC+8)</span></div>
       <main className="workspace">
         {note ? <Review key={note.current.id + ':' + note.current.revision + ':' + note.current.approvedAt} note={note}
@@ -255,7 +288,7 @@ function App() {
           : <><header className="page-title">
             <div><h1>{page === 'releases' ? 'Release monitor' : 'Source status'}</h1>
               <p>{page === 'releases'
-                ? 'Track China macro releases and review English flash notes.'
+                ? 'Track China macro releases and download English research packages.'
                 : 'Review the latest connection and parsing results for each publisher.'}</p></div>
             {mode === 'live' && <button className="button primary" disabled={checking} onClick={() => void runCheck()}>
               <RefreshCw className={checking ? 'spin' : ''} size={16} /> {checking ? 'Checking sources…' : 'Check now'}
@@ -319,7 +352,7 @@ function PrintPage({ id, versionId }: { id: string; versionId: string }) {
   const [error, setError] = useState('');
   useEffect(() => { void api<NoteDetail>('/api/notes/' + id + '?versionId=' + versionId).then(setNote).catch((failure) => setError(failure.message)); }, [id, versionId]);
   if (error) return <p role="alert">{error}</p>;
-  return note?.current.approvedAt ? <PrintableReport note={note} /> : <p>Loading approved report…</p>;
+  return note ? <PrintableReport note={note} /> : <p>Loading research report…</p>;
 }
 
 const print = location.pathname.match(/^\/print\/(\d+)\/(\d+)$/);

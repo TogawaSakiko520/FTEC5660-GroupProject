@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react';
 import Chart from 'chart.js/auto';
 import {
-  displayPublished, formatSigned, indicatorNames, monthLabel, publisherNames, seriesDefinitions,
+  analysisLead, displayPublished, formatSigned, indicatorNames, methodLabel, monthLabel, publisherNames,
+  researchSections, researchVersionLabel, seriesDefinitions, signalLabels,
   type NoteDetail, type NoteFacts,
 } from '../domain.ts';
 
@@ -90,24 +91,29 @@ export function TrendSources({ facts }: { facts: NoteFacts }) {
 
 export function PrintableReport({ note }: { note: NoteDetail }) {
   const ready = useRef<HTMLDivElement>(null);
-  const { facts, interpretation, approvedAt, number } = note.current;
+  const { facts, interpretation, approvedAt, createdAt } = note.current;
+  const unresolved = interpretation.figureChecks?.filter(({ status }) => status === 'unlocated') ?? [];
   function markReady() {
     ready.current?.setAttribute('data-print-ready', 'true');
   }
   return <div className="print-report" ref={ready}>
     <div className="print-kicker">CHINA MACRO FLASH NOTES</div>
     <h1>{seriesDefinitions[note.series].title}</h1>
-    <p className="print-date">{monthLabel(note.month)} · Approved version {number}{note.mode === 'replay' ? ' · Historical replay' : ''}</p>
-    {approvedAt && <p className="print-approval">Approved {displayPublished(approvedAt)}</p>}
+    <p className="print-date">{monthLabel(note.month)} · {researchVersionLabel(note.current)}{note.mode === 'replay' ? ' · Historical replay' : ''}</p>
+    <p className="print-approval">{displayPublished(approvedAt ?? createdAt)} · {methodLabel(interpretation.method)}</p>
     <h2>Key readings</h2>
     <KeyReadings facts={facts} print />
+    {facts.signal && <p className="print-signal"><strong>Rule signal</strong> · {signalLabels[facts.signal.code]}</p>}
     <h2>Six-month spread</h2>
     <SpreadChart facts={facts} onReady={markReady} />
     <TrendSources facts={facts} />
     <h2>Interpretation</h2>
-    <p className="print-approval">{interpretation.method}</p>
     {interpretation.paragraphs.map((paragraph, index) => (
-      <p key={index}>{paragraph.text} <span className="print-references">[{paragraph.evidenceIds.join(', ')}]</span></p>
+      <section key={index} className="print-section">
+        {interpretation.format === 'research' && <h3>{researchSections[index]}</h3>}
+        <p>{interpretation.format === 'research' && index === 0 && analysisLead(facts) + ' '}
+          {paragraph.text} <span className="print-references">[{paragraph.evidenceIds.join(', ')}]</span></p>
+      </section>
     ))}
     <h2>Sources</h2>
     <ul className="print-sources">
@@ -116,5 +122,11 @@ export function PrintableReport({ note }: { note: NoteDetail }) {
         <span> · {displayPublished(source.publishedAt)} · {source.locator}</span>
       </li>)}
     </ul>
+    {!!unresolved.length && <section>
+      <h3>Figures without a located source</h3>
+      <ul className="print-sources">{unresolved.map((entry, index) => <li key={index}>
+        {entry.draftValue} · {entry.evidenceId} · Paragraph {entry.paragraph + 1}
+      </li>)}</ul>
+    </section>}
   </div>;
 }

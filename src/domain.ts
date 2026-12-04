@@ -6,6 +6,13 @@ export type Indicator = 'PPI' | 'CPI' | 'M1' | 'M2';
 export type DocumentKind = 'ppi' | 'cpi' | 'price-context' | 'money';
 export type Publisher = 'NBS' | 'PBOC';
 
+export const paragraphLimit = 1399;
+export const researchSections = [
+  'Indicator Analysis & Assessment',
+  'Attribution Analysis',
+  'Outlook & Investment Implications',
+] as const;
+
 export const seriesDefinitions = {
   prices: { title: 'China Price Flash', inputs: ['PPI', 'CPI'], formula: 'PPI − CPI' },
   money: { title: 'China Money Supply Flash', inputs: ['M1', 'M2'], formula: 'M1 − M2' },
@@ -51,6 +58,7 @@ export interface SourceDocument {
   html: string;
   observations: Observation[];
   background?: { locator: string; excerpt: string };
+  commentary?: Pick<Evidence, 'id' | 'locator' | 'excerpt'>[];
 }
 
 export interface Evidence {
@@ -61,6 +69,11 @@ export interface Evidence {
   publishedAt: string;
   locator: string;
   excerpt: string;
+  month?: string;
+  kind?: 'reading' | 'commentary' | 'release-status' | 'definition' | 'policy';
+  fetchedAt?: string;
+  fromTool?: true;
+  summary?: string;
 }
 
 export interface TrendPoint {
@@ -81,7 +94,26 @@ export interface NoteFacts {
   definitionBreak: boolean;
   trend: TrendPoint[];
   evidence: Evidence[];
+  signal?: MacroSignal;
 }
+
+export interface MacroSignal {
+  code: 'SIGN_REVERSAL' | 'SIGNIFICANT_ANOMALY' | 'SUSTAINED_TREND' | 'EXTREME_DIVERGENCE'
+    | 'STABLE_RANGE' | 'INSUFFICIENT_HISTORY';
+  level: 'HIGH' | 'MEDIUM' | 'LOW';
+  summary: string;
+  direction: 'rising' | 'falling' | 'unchanged' | null;
+  spread: 'widening' | 'narrowing' | 'unchanged' | null;
+}
+
+export const signalLabels: Record<MacroSignal['code'], string> = {
+  SIGN_REVERSAL: 'Sign reversal',
+  SIGNIFICANT_ANOMALY: 'Large monthly move',
+  SUSTAINED_TREND: 'Sustained trend',
+  EXTREME_DIVERGENCE: 'Extreme divergence',
+  STABLE_RANGE: 'Stable range',
+  INSUFFICIENT_HISTORY: 'Insufficient history',
+};
 
 export interface Paragraph {
   text: string;
@@ -91,6 +123,29 @@ export interface Paragraph {
 export interface Interpretation {
   method: 'DeepSeek' | 'Template-generated';
   paragraphs: Paragraph[];
+  format?: 'research';
+  figureChecks?: FigureCheck[];
+  activity?: ToolActivity[];
+  fallbackReason?: string;
+}
+
+export interface FigureCheck {
+  paragraph: number;
+  evidenceId: string;
+  draftValue: string;
+  sourceQuote: string;
+  status: 'located' | 'corrected' | 'unlocated';
+  value?: string;
+}
+
+export interface ToolActivity {
+  tool: 'crawl_official_releases' | 'get_context';
+  month: string;
+  publisher: Publisher;
+  request: string;
+  result: string;
+  sourceIds: string[];
+  calledAt: string;
 }
 
 export interface NoteVersion {
@@ -127,6 +182,7 @@ export interface CheckResult {
   checkedAt: string;
   articles: number;
   errors: string[];
+  activity?: ToolActivity[];
 }
 
 export function shiftMonth(month: string, offset: number): string {
@@ -161,6 +217,75 @@ export function displayPublished(value: string): string {
   }).format(new Date(value)) + ' China time';
 }
 
+export function researchVersionLabel(version: NoteVersion) {
+  return (version.approvedAt ? 'Approved version ' : 'Research version ') + version.number;
+}
+
+export function methodLabel(method: Interpretation['method']) {
+  return method === 'DeepSeek' ? 'Agent-generated · DeepSeek' : method;
+}
+
+export function evaluateMacroSignal(
+  series: Series,
+  month: string,
+  gap: string,
+  change: string | null,
+  trend: TrendPoint[],
+): MacroSignal {
+  const current = new Decimal(gap);
+  const delta = change === null ? null : new Decimal(change);
+  const previous = delta === null ? null : current.minus(delta);
+  const direction = delta === null ? null : delta.gt(0) ? 'rising' : delta.lt(0) ? 'falling' : 'unchanged';
+  const magnitudeChange = previous === null ? null : current.abs().cmp(previous.abs());
+  const spread = magnitudeChange === null ? null : magnitudeChange > 0 ? 'widening'
+    : magnitudeChange < 0 ? 'narrowing' : 'unchanged';
+  const label = series === 'prices' ? 'PPI–CPI spread' : 'M1–M2 spread';
+  const result = (code: MacroSignal['code'], level: MacroSignal['level'], summary: string): MacroSignal => ({
+    code, level, summary, direction, spread,
+  });
+  if (previous && !current.isZero() && !previous.isZero() && current.isNegative() !== previous.isNegative()) {
+    return result('SIGN_REVERSAL', 'HIGH', `The ${label} turned ${current.isNegative() ? 'negative' : 'positive'}.`);
+  }
+  if (delta?.abs().gte('0.5')) {
+    const magnitude = spread === 'unchanged' ? 'held steady' : `was ${spread}`;
+    return result('SIGNIFICANT_ANOMALY', 'HIGH',
+      `The signed ${label} moved ${formatSigned(delta.toString())} pp from the previous month, reaching the 0.5 pp threshold. The absolute gap ${magnitude}.`);
+  }
+
+  const window = trend.slice(-4);
+  if (window.length === 4 && window.every((point, index) => point.value !== null
+    && point.month === shiftMonth(month, index - 3) && point.definition !== null
+    && point.definition === window[3].definition)) {
+    const values = window.map(({ value }) => new Decimal(value!));
+    const moves = values.slice(1).map((value, index) => value.cmp(values[index]));
+    if (moves.every((move) => move === 1) || moves.every((move) => move === -1)) {
+      return result('SUSTAINED_TREND', 'MEDIUM',
+        `The signed ${label} ${moves[0] === 1 ? 'rose' : 'fell'} for three consecutive months.`);
+    }
+  }
+
+  if (current.abs().gte(series === 'prices' ? 3 : 5)) {
+    return result('EXTREME_DIVERGENCE', 'MEDIUM',
+      `The ${label} of ${formatSigned(gap)} pp meets the absolute-spread threshold.`);
+  }
+  if (previous === null) {
+    return result('INSUFFICIENT_HISTORY', 'LOW', 'A comparable previous-month spread is unavailable.');
+  }
+  return result('STABLE_RANGE', 'LOW', 'The available readings did not trigger a spread alert.');
+}
+
+export function releaseEvidence(doc: SourceDocument, item: Pick<Evidence, 'id' | 'locator' | 'excerpt'>,
+  kind: Evidence['kind']): Evidence {
+  const { publisher, url, title, publishedAt, month } = doc;
+  return { ...item, publisher, url, title, publishedAt, month, kind };
+}
+
+export function analysisLead(facts: NoteFacts) {
+  const { left, right, gap, change } = facts;
+  const comparison = change === null ? '' : ` The signed spread changed ${formatSigned(change)} pp from the previous month.`;
+  return `${left.indicator} was ${formatSigned(left.value)}% YoY and ${right.indicator} was ${formatSigned(right.value)}% YoY in ${monthLabel(facts.month)}, a spread of ${formatSigned(gap)} pp.${comparison}`;
+}
+
 export function buildFacts(series: Series, month: string, documents: SourceDocument[]): NoteFacts | null {
   const { inputs } = seriesDefinitions[series];
 
@@ -185,35 +310,31 @@ export function buildFacts(series: Series, month: string, documents: SourceDocum
   const current = pair(month);
   if (!current) return null;
 
-  function evidence(doc: SourceDocument, id: string, locator: string, excerpt: string): Evidence {
-    const { publisher, url, title, publishedAt } = doc;
-    return { id, publisher, url, title, publishedAt, locator, excerpt };
-  }
-
   const previousMonth = shiftMonth(month, -1);
   const previous = pair(previousMonth);
   const definitionBreak = previous !== null && previous.definition !== current.definition;
-  const sources = [current.left, current.right].map(({ doc, value }) => (
-    evidence(doc, value.indicator, value.locator, value.excerpt)
-  ));
-  const context = series === 'prices'
-    ? documents.find((doc) => doc.kind === 'price-context' && doc.month === month)
+  const change = previous && !definitionBreak ? new Decimal(current.gap).minus(previous.gap).toString() : null;
+  const sources = [current.left, current.right].map(({ doc, value: { indicator, locator, excerpt } }) =>
+    releaseEvidence(doc, { id: indicator, locator, excerpt }, 'reading'));
+  const context = series === 'prices' ? documents.find((doc) => doc.kind === 'price-context' && doc.month === month)
     : current.left.doc;
-  if (context?.background) {
-    sources.push(evidence(context, 'BACKGROUND', context.background.locator, context.background.excerpt));
+  if (context?.commentary) {
+    sources.push(...context.commentary.map((item) => releaseEvidence(context, item, 'commentary')));
   }
+  if (series === 'money' && context?.background) {
+    sources.push(releaseEvidence(context, { id: 'RELEASE_STATUS', ...context.background }, 'release-status'));
+  }
+  const trend = Array.from({ length: 6 }, (_, index) => {
+    const period = shiftMonth(month, index - 5);
+    const point = pair(period);
+    return {
+      month: period, value: point?.gap ?? null, definition: point?.definition ?? null,
+      ...(point ? { sources: [point.left, point.right].map(({ value, doc }) => ({ indicator: value.indicator, url: doc.url })) } : {}),
+    };
+  });
   return {
     series, month, left: current.left.value, right: current.right.value, gap: current.gap,
-    previousMonth, definitionBreak,
-    change: previous && !definitionBreak ? new Decimal(current.gap).minus(previous.gap).toString() : null,
-    trend: Array.from({ length: 6 }, (_, index) => {
-      const period = shiftMonth(month, index - 5);
-      const point = pair(period);
-      return {
-        month: period, value: point?.gap ?? null, definition: point?.definition ?? null,
-        ...(point ? { sources: [point.left, point.right].map(({ value, doc }) => ({ indicator: value.indicator, url: doc.url })) } : {}),
-      };
-    }),
-    evidence: sources,
+    previousMonth, definitionBreak, change, trend, evidence: sources,
+    signal: evaluateMacroSignal(series, month, current.gap, change, trend),
   };
 }

@@ -48,7 +48,7 @@ export async function createApp(options: Options) {
     return { rows, checks, checking: mode === 'live' && workflow.checking, replayMonths: months };
   });
 
-  app.post('/api/checks', async () => workflow.check());
+  app.post('/api/checks', async () => workflow.check(true));
 
   app.post('/api/replays', async (request) => {
     const { month, step } = z.object({
@@ -78,9 +78,13 @@ export async function createApp(options: Options) {
 
   app.get('/api/notes/:id/export', async (request, reply) => {
     const { id } = z.object({ id: idSchema }).parse(request.params);
-    const { versionId, format } = z.object({ versionId: idSchema, format: z.enum(['pdf', 'markdown']) }).parse(request.query);
+    const { versionId, revision, format } = z.object({
+      versionId: idSchema, revision: idSchema.optional(), format: z.enum(['pdf', 'markdown']),
+    }).parse(request.query);
     const note = await store.note(id, versionId);
-    if (!note.current.approvedAt) throw new WorkflowError(409, 'Approve this version before exporting it.');
+    if (revision !== undefined && revision !== note.current.revision) {
+      throw new WorkflowError(409, 'This version has changed. Reopen it before exporting.');
+    }
     const address = app.server.address();
     if (!address || typeof address === 'string') throw new Error('The export server address is unavailable.');
     const { body, type, name } = await exporter.render('http://127.0.0.1:' + address.port, note, format);

@@ -1,96 +1,111 @@
-import { isDeepStrictEqual } from 'node:util';
-import { buildFacts, type CheckResult, type Mode, type Publisher, type Series, type SourceDocument } from '../domain.ts';
-import { templateInterpretation, writeInterpretation, type Writer } from './deepseek.ts';
-import { discoverSource, extractDocument, fetchOfficial, loadReplay } from './sources.ts';
-import { releaseKey, sameRelease, Store, type PreparedNote } from './store.ts';
+import { seriesDefinitions, buildFacts, type Mode, type Publisher, type Series, type SourceDocument,
+  type ToolActivity } from '../domain.ts';
+import { ResearchAgent } from './agent.ts';
+import { templateInterpretation, type ChatMessage } from './deepseek.ts';
+import { loadReplay } from './sources.ts';
+import { releaseKey, sameRelease, sameResearchInputs, Store, type PreparedNote } from './store.ts';
 
 const publishers = ['NBS', 'PBOC'] as const;
-const seriesList: Series[] = ['prices', 'money'];
+const seriesList = ['prices', 'money'] as const;
 
-function errorMessage(error: unknown) {
-  return error instanceof Error ? error.message : 'Unknown source error.';
+interface IngestOptions {
+  agent?: ResearchAgent;
+  recheck?: ReadonlySet<Publisher>;
+  manual?: boolean;
+  record?: (activity: ToolActivity) => void;
 }
 
-export async function ingest(store: Store, mode: Mode, incoming: SourceDocument[], writer?: Writer) {
+export async function ingest(store: Store, mode: Mode, incoming: SourceDocument[], options: IngestOptions = {}) {
   const [existing, notes] = await Promise.all([store.documents(mode), store.currentNotes(mode)]);
   const releases = new Map(existing.map((entry) => [releaseKey(entry), entry]));
-  const changed: SourceDocument[] = [];
-  for (const doc of incoming) {
-    const key = releaseKey(doc);
-    const old = releases.get(key);
-    if (!old || !sameRelease(old, doc)) {
-      changed.push(doc);
-      releases.set(key, doc);
-    }
-  }
-  const docs = [...releases.values()];
-  const months = new Set(docs.map((doc) => doc.month));
-  const prepared: PreparedNote[] = [];
-  for (const month of [...months].sort().reverse()) {
-    for (const series of seriesList) {
-      const facts = buildFacts(series, month, docs);
-      const previous = notes.find((note) => note.period === month && note.series === series);
-      if (!facts || (previous && isDeepStrictEqual(previous.facts, facts))) continue;
-      const interpretation = mode === 'replay' ? templateInterpretation(facts) : await writeInterpretation(facts, writer);
-      prepared.push({ facts, interpretation });
-    }
-  }
-  if (changed.length || prepared.length) await store.storeBatch(mode, changed, prepared);
-  return { documents: changed.length, drafts: prepared.length };
-}
-
-async function checkPublisher(publisher: Publisher) {
-  const result: CheckResult = { publisher, checkedAt: new Date().toISOString(), articles: 0, errors: [] };
-  const grouped = new Map<string, SourceDocument[]>();
-  try {
-    const candidates = await discoverSource(publisher);
-    const articles = await Promise.allSettled(candidates.map(async (candidate) => (
-      extractDocument(candidate, await fetchOfficial(candidate.url))
-    )));
-    for (const [index, article] of articles.entries()) {
-      if (article.status === 'rejected') {
-        result.errors.push(candidates[index].url + ' — ' + errorMessage(article.reason));
-        continue;
+  const changed = new Map<string, SourceDocument>();
+  function merge(documents: SourceDocument[]) {
+    for (const doc of documents) {
+      const key = releaseKey(doc);
+      const old = releases.get(key);
+      if (!old || !sameRelease(old, doc)) {
+        changed.set(key, doc);
+        releases.set(key, doc);
       }
-      const document = article.value;
-      const key = releaseKey(document);
-      const group = grouped.get(key) ?? [];
-      group.push(document);
-      grouped.set(key, group);
-    }
-  } catch (error) {
-    result.errors.push(errorMessage(error));
-  }
-  const documents: SourceDocument[] = [];
-  for (const group of grouped.values()) {
-    const [first] = group;
-    const readings = (doc: SourceDocument) => doc.observations.map(({ indicator, value, definition }) => ({ indicator, value, definition }));
-    if (group.some((candidate) => !isDeepStrictEqual(readings(first), readings(candidate)))) {
-      result.errors.push('Conflicting readings for ' + first.kind + ' in ' + first.month + '.');
-    } else {
-      documents.push(first);
     }
   }
-  result.articles = documents.length;
-  return { result, documents };
+  merge(incoming);
+
+  const agent = mode === 'live' ? options.agent ?? new ResearchAgent() : undefined;
+  const record = options.record ?? (() => undefined);
+  const collected = new Map<Series, { month: string; conversation: ChatMessage[]; activity: ToolActivity[] }>();
+  if (agent) {
+    for (const series of seriesList) {
+      const publisher = series === 'prices' ? 'NBS' : 'PBOC';
+      const documents = [...releases.values()].filter((doc) => doc.publisher === publisher);
+      const month = documents.map((doc) => doc.month).sort().at(-1);
+      if (!month) continue;
+      const available = documents.filter((doc) => doc.month === month).flatMap((doc) => doc.observations);
+      const missing = seriesDefinitions[series].inputs.filter((item) => !available.some(({ indicator }) => indicator === item));
+      const newlyObserved = [...changed.values()].some((doc) => doc.month === month && doc.publisher === publisher);
+      const recheck = options.recheck?.has(publisher) && (options.manual || newlyObserved);
+      if (!recheck && !(missing.length && (newlyObserved || options.manual))) continue;
+      const activity: ToolActivity[] = [];
+      const { documents: recovered, conversation } = await agent.completeRelease(series, month, missing, (entry) => {
+        activity.push(entry);
+        record(entry);
+      }, recheck);
+      merge(recovered);
+      collected.set(series, { month, conversation, activity });
+    }
+  }
+
+  const documents = [...releases.values()];
+  const months = [...new Set(documents.map(({ month }) => month))].sort().reverse();
+  const cached = notes.flatMap(({ facts }) => facts.evidence.filter(({ fromTool }) => fromTool));
+  const pending = months.flatMap((month) => seriesList.flatMap((series) => {
+    const facts = buildFacts(series, month, documents);
+    const previous = notes.find((note) => note.period === month && note.series === series);
+    return facts && (!previous || !sameResearchInputs(previous.facts, facts)) ? [facts] : [];
+  }));
+  const prepared: PreparedNote[] = [];
+  for (let index = 0; index < pending.length; index += 2) {
+    prepared.push(...await Promise.all(pending.slice(index, index + 2).map(async (facts): Promise<PreparedNote> => {
+      if (!agent) return { facts, interpretation: templateInterpretation(facts) };
+      const collection = collected.get(facts.series);
+      const applicable = collection?.month === facts.month ? collection : undefined;
+      const note = await agent.write(facts, cached, record, applicable?.conversation);
+      if (applicable?.activity.length) {
+        note.interpretation.activity = [...applicable.activity, ...note.interpretation.activity];
+      }
+      return note;
+    })));
+  }
+
+  if (changed.size || prepared.length) await store.storeBatch(mode, [...changed.values()], prepared);
+  return { documents: changed.size, drafts: prepared.length };
 }
 
 export class Workflow {
   private activeCheck?: Promise<Awaited<ReturnType<typeof ingest>>>;
   private activeReplay: Promise<unknown> = Promise.resolve();
-  constructor(private store: Store) {}
+  constructor(private store: Store, private agent = new ResearchAgent()) {}
 
   get checking() { return this.activeCheck !== undefined; }
 
-  check() {
-    this.activeCheck ??= this.checkSources().finally(() => { this.activeCheck = undefined; });
+  check(manual = false) {
+    this.activeCheck ??= this.checkSources(manual).finally(() => { this.activeCheck = undefined; });
     return this.activeCheck;
   }
 
-  private async checkSources() {
-    const results = await Promise.all(publishers.map(checkPublisher));
-    await this.store.saveChecks(results.map((item) => item.result));
-    return ingest(this.store, 'live', results.flatMap((item) => item.documents));
+  private async checkSources(manual: boolean) {
+    const results = await Promise.all(publishers.map((publisher) => this.agent.crawler.collect(publisher)));
+    const activity: ToolActivity[] = [];
+    try {
+      return await ingest(this.store, 'live', results.flatMap((item) => item.documents), {
+        agent: this.agent, manual, record: (entry) => activity.push(entry),
+        recheck: new Set(results.filter(({ result }) => result.errors.length).map(({ result }) => result.publisher)),
+      });
+    } finally {
+      await this.store.saveChecks(results.map(({ result }) => ({
+        ...result, activity: activity.filter(({ publisher }) => publisher === result.publisher),
+      })));
+    }
   }
 
   replay(month: string, step: 'cpi-only' | 'complete') {

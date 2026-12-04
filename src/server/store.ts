@@ -44,7 +44,15 @@ export const releaseKey = (value: Pick<SourceDocument, 'month' | 'kind'>) => val
 export function sameRelease(left: SourceDocument, right: SourceDocument) {
   return left.url === right.url && left.title === right.title && left.publishedAt === right.publishedAt
     && isDeepStrictEqual(left.observations, right.observations)
-    && isDeepStrictEqual(left.background ?? null, right.background ?? null);
+    && isDeepStrictEqual(left.background ?? null, right.background ?? null)
+    && isDeepStrictEqual(left.commentary ?? null, right.commentary ?? null);
+}
+
+export function sameResearchInputs(left: NoteFacts, right: NoteFacts) {
+  return isDeepStrictEqual(
+    { ...left, evidence: left.evidence.filter((item) => !item.fromTool) },
+    { ...right, evidence: right.evidence.filter((item) => !item.fromTool) },
+  );
 }
 
 export class Store {
@@ -69,9 +77,10 @@ export class Store {
   async documents(mode: Mode): Promise<SourceDocument[]> {
     const { rows } = await this.pool.query<{
       kind: DocumentKind; period: string; url: string; published_at: string; fetched_at: Date;
-      title: string; background: SourceDocument['background']; observations: SourceDocument['observations'];
+      title: string; background: SourceDocument['background']; commentary: SourceDocument['commentary'];
+      observations: SourceDocument['observations'];
     }>(`
-      SELECT r.kind, r.period, r.url, r.published_at, r.fetched_at, r.title, r.background,
+      SELECT r.kind, r.period, r.url, r.published_at, r.fetched_at, r.title, r.background, r.commentary,
         COALESCE((SELECT jsonb_agg(jsonb_build_object(
           'indicator', o.indicator, 'month', o.period, 'value', o.value::text, 'unit', o.unit,
           'frequency', o.frequency, 'definition', o.definition, 'locator', o.locator, 'excerpt', o.excerpt
@@ -86,6 +95,7 @@ export class Store {
       month: row.period, url: row.url, title: row.title, publishedAt: row.published_at,
       fetchedAt: row.fetched_at.toISOString(), html: '', observations: row.observations,
       background: row.background ?? undefined,
+      commentary: row.commentary ?? undefined,
     }));
   }
 
@@ -104,9 +114,10 @@ export class Store {
     await this.transaction(async (client) => {
       for (const doc of changed) {
         const { rows: [{ id }] } = await client.query<{ id: number }>(`
-          INSERT INTO releases (mode, kind, period, url, published_at, fetched_at, title, html, background)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING id
-        `, [mode, doc.kind, doc.month, doc.url, doc.publishedAt, doc.fetchedAt, doc.title, doc.html, doc.background ?? null]);
+          INSERT INTO releases (mode, kind, period, url, published_at, fetched_at, title, html, background, commentary)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id
+        `, [mode, doc.kind, doc.month, doc.url, doc.publishedAt, doc.fetchedAt, doc.title, doc.html,
+          doc.background ?? null, doc.commentary ? JSON.stringify(doc.commentary) : null]);
         for (const row of doc.observations) {
           await client.query(`
             INSERT INTO observations (release_id, indicator, period, value, unit, frequency, definition, locator, excerpt)
@@ -124,7 +135,7 @@ export class Store {
         const { rows: [current] } = await client.query<VersionRow>(`
           SELECT * FROM note_versions WHERE note_id = $1 ORDER BY number DESC LIMIT 1
         `, [id]);
-        if (current && isDeepStrictEqual(current.facts, facts)) continue;
+        if (current && sameResearchInputs(current.facts, facts)) continue;
         await client.query(`
           INSERT INTO note_versions (note_id, number, facts, interpretation) VALUES ($1,$2,$3,$4)
         `, [id, (current?.number ?? 0) + 1, facts, interpretation]);
@@ -157,17 +168,18 @@ export class Store {
   async saveChecks(checks: CheckResult[]) {
     for (const check of checks) {
       await this.pool.query(`
-        INSERT INTO source_checks (publisher, checked_at, articles, errors) VALUES ($1,$2,$3,$4)
+        INSERT INTO source_checks (publisher, checked_at, articles, errors, activity) VALUES ($1,$2,$3,$4,$5)
         ON CONFLICT (publisher) DO UPDATE SET checked_at = EXCLUDED.checked_at,
-          articles = EXCLUDED.articles, errors = EXCLUDED.errors
-      `, [check.publisher, check.checkedAt, check.articles, JSON.stringify(check.errors)]);
+          articles = EXCLUDED.articles, errors = EXCLUDED.errors,
+          activity = CASE WHEN EXCLUDED.activity = '[]'::jsonb THEN source_checks.activity ELSE EXCLUDED.activity END
+      `, [check.publisher, check.checkedAt, check.articles, JSON.stringify(check.errors), JSON.stringify(check.activity ?? [])]);
     }
   }
 
   async checks(): Promise<CheckResult[]> {
     const { rows } = await this.pool.query('SELECT * FROM source_checks ORDER BY publisher');
     return rows.map((row) => ({ publisher: row.publisher, checkedAt: row.checked_at.toISOString(),
-      articles: row.articles, errors: row.errors }));
+      articles: row.articles, errors: row.errors, activity: row.activity }));
   }
 
   async note(id: number, versionId?: number): Promise<NoteDetail> {
@@ -197,7 +209,13 @@ export class Store {
       }
       if (paragraphs) {
         if (!supportedReferences(paragraphs, current.facts)) throw new WorkflowError(400, 'Unknown evidence reference.');
-        const interpretation = { ...current.interpretation, paragraphs };
+        if (current.interpretation.format === 'research' && paragraphs.length !== 3) {
+          throw new WorkflowError(400, 'A research note requires three sections.');
+        }
+        const interpretation = { ...current.interpretation, paragraphs,
+          figureChecks: current.interpretation.figureChecks?.filter(({ paragraph }) =>
+            isDeepStrictEqual(paragraphs[paragraph], current.interpretation.paragraphs[paragraph])),
+        };
         await client.query('UPDATE note_versions SET interpretation = $1, revision = revision + 1 WHERE id = $2',
           [interpretation, versionId]);
       } else {

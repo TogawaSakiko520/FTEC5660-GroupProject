@@ -7,7 +7,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { createApp } from '../src/server/app.ts';
 import { cleanTestDatabase } from './test-database.ts';
 
-test('reviews both historical releases in the browser and exports approved evidence', { timeout: 70_000 }, async (context) => {
+test('downloads both research packages as soon as their official inputs are ready', { timeout: 70_000 }, async (context) => {
   const app = await createApp({ databaseUrl: await cleanTestDatabase(), scheduled: false });
   context.after(() => app.close());
   const origin = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -23,7 +23,7 @@ test('reviews both historical releases in the browser and exports approved evide
     const priceRow = page.getByRole('row').filter({ hasText: 'China Price Flash' }).filter({ hasText: 'October 2026' });
     await priceRow.getByText('Waiting for data').waitFor();
     await page.getByRole('button', { name: 'Run replay' }).click();
-    await priceRow.getByText('Ready for review').waitFor();
+    await priceRow.getByText('Research ready').waitFor();
     if (capture) await page.screenshot({ path: join(capture, 'monitor.png'), fullPage: true });
 
     for (const [label, spread, originDomain] of [
@@ -36,11 +36,8 @@ test('reviews both historical releases in the browser and exports approved evide
       assert.match(await page.locator('.reading-spread').innerText(), new RegExp(spread.replace('+', '\\+')));
       assert.ok((await page.getByRole('link', { name: 'Open official release' }).getAttribute('href'))?.includes(originDomain));
       if (capture && label === 'China Price Flash') await page.screenshot({ path: join(capture, 'review.png'), fullPage: true });
-      const review = page.getByRole('textbox', { name: 'Interpretation paragraph 1' });
-      await review.fill('Reviewed against the official year-over-year releases.');
-      await page.getByRole('button', { name: 'Save changes' }).click();
-      await page.getByRole('button', { name: 'Approve version' }).click();
-      await page.getByText('Approved', { exact: true }).waitFor();
+      const outlook = await page.getByRole('heading', { name: 'Outlook & Investment Implications' })
+        .locator('..').locator('p').innerText();
 
       const pendingZip = page.waitForEvent('download');
       await page.getByRole('button', { name: 'Download Markdown' }).click();
@@ -49,8 +46,22 @@ test('reviews both historical releases in the browser and exports approved evide
       const md = strFromU8(markdownPackage[Object.keys(markdownPackage).find((file) => file.endsWith('.md'))!]);
       assert.ok(markdownPackage['spread-trend.png'].length > 1000);
       assert.ok(md.includes(spread + ' pp'));
-      assert.ok(md.includes('Reviewed against the official year-over-year releases.'));
+      assert.ok(md.includes(outlook));
+      assert.ok(md.includes('Research version 1'));
       assert.ok(md.includes('https://' + originDomain));
+      const data = JSON.parse(strFromU8(markdownPackage['research-data.json']));
+      assert.equal(data.approvedAt, null);
+      assert.equal(data.facts.signal.code, 'SIGNIFICANT_ANOMALY');
+      assert.equal(data.interpretation.paragraphs[2].text, outlook);
+      assert.ok(data.facts.evidence.some((item: { url: string; excerpt: string }) => item.url.includes(originDomain) && item.excerpt));
+
+      const printable = await browser.newPage();
+      try {
+        await printable.goto(new URL('/print/' + data.noteId + '/' + data.id, origin).href);
+        await printable.locator('[data-print-ready="true"]').waitFor();
+        await printable.getByText(outlook, { exact: false }).waitFor();
+        assert.match(await printable.locator('.reading-spread').innerText(), new RegExp(spread.replace('+', '\\+')));
+      } finally { await printable.close(); }
 
       const pendingPdf = page.waitForEvent('download');
       await page.getByRole('button', { name: 'Download PDF' }).click();
@@ -60,8 +71,17 @@ test('reviews both historical releases in the browser and exports approved evide
       assert.ok(bytes.includes(Buffer.from(originDomain)));
       assert.ok(bytes.includes(Buffer.from('/Subtype /Image')));
       if (capture) await pdf.saveAs(join(capture, pdf.suggestedFilename()));
+
+      if (label === 'China Price Flash') {
+        await page.getByRole('button', { name: 'Edit interpretation' }).click();
+        const review = page.getByRole('textbox', { name: 'Interpretation paragraph 1' });
+        await review.fill('Reviewed against the official year-over-year releases.');
+        await page.getByRole('button', { name: 'Save changes' }).click();
+        await page.getByRole('button', { name: 'Approve version' }).click();
+        await page.getByText('Approved', { exact: true }).waitFor();
+      }
       await page.getByRole('button', { name: 'Release monitor', exact: true }).last().click();
-      await row.getByText('Approved', { exact: true }).waitFor();
+      await row.getByText(label === 'China Price Flash' ? 'Approved' : 'Research ready', { exact: true }).waitFor();
     }
   } finally {
     await browser.close();

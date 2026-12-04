@@ -37,10 +37,11 @@ function classify(title: string, publisher: Publisher): DocumentKind | null {
   return null;
 }
 
-function safeUrl(href: string, base: string, publisher: Publisher) {
+export function officialUrl(href: string, publisher: Publisher, base: string = sourceLists[publisher]) {
   try {
     const url = new URL(href, base);
-    if (url.hostname !== new URL(sourceLists[publisher]).hostname || !['https:', 'http:'].includes(url.protocol)) return null;
+    if (url.hostname !== new URL(sourceLists[publisher]).hostname || !['https:', 'http:'].includes(url.protocol)
+      || url.port || url.username || url.password) return null;
     url.protocol = 'https:';
     url.hash = '';
     url.search = '';
@@ -56,7 +57,7 @@ export function discoverArticles(html: string, base: string, publisher: Publishe
   $('a[href]').each((_, element) => {
     const link = $(element);
     const kind = classify(link.attr('title') ?? link.text(), publisher);
-    const url = safeUrl(link.attr('href') ?? '', base, publisher);
+    const url = officialUrl(link.attr('href') ?? '', publisher, base);
     if (kind && url) articles.set(url, { kind, url });
   });
   return [...articles.values()];
@@ -84,8 +85,7 @@ export function extractDocument(candidate: Candidate, html: string, fetchedAt = 
   const paragraphs = root.find('p').toArray().map((node) => clean($(node).text())).filter(Boolean);
   if (paragraphs.length === 0) throw new Error('The official article body could not be read.');
   const headingMonth = matchText(title).match(monthPattern);
-  const date = publishedAt(clean($('#shijian').text()) || $('meta[name="PubDate"]').attr('content')
-    || clean($('.xilan_titf').text()) || candidate.dateHint || '');
+  const date = articleDate($, candidate.dateHint);
   const base = { ...candidate, publisher, title, publishedAt: date, fetchedAt, html };
 
   if (candidate.kind === 'money') {
@@ -108,17 +108,21 @@ export function extractDocument(candidate: Candidate, html: string, fetchedAt = 
       return observation(indicator, month, rateValue(match, indicator), locator, original);
     });
     const background = paragraphs.find((line) => /当期数据为初步数/.test(line));
+    const explanation = paragraphs.find((line) => /(?:M1|狭义货币|M2|广义货币).*(主要原因|主要是|主要受|影响|带动|推动)/.test(line));
     return { ...base, month, observations,
+      ...(explanation ? { commentary: [{ id: 'MONEY_CONTEXT', locator: 'Money supply commentary', excerpt: explanation }] } : {}),
       background: background ? { locator: 'Report footnote on data status', excerpt: background } : undefined };
   }
 
   if (!headingMonth) throw new Error('The price reference month could not be read.');
   const month = formatMonth(headingMonth[1], headingMonth[2]);
   if (candidate.kind === 'price-context') {
-    const excerpt = paragraphs.find((line) => /从同比看.*(?:PPI|CPI)/.test(line))
-      ?? paragraphs.find((line) => /同比.*CPI|同比.*PPI/.test(line));
-    if (!excerpt) throw new Error('A year-over-year official explanation could not be read.');
-    return { ...base, month, observations: [], background: { locator: 'Official year-over-year commentary', excerpt } };
+    const commentary = (['CPI', 'PPI'] as const).flatMap((indicator) => {
+      const excerpt = paragraphs.find((line) => new RegExp('从同比看.*?全国' + indicator).test(line));
+      return excerpt ? [{ id: indicator + '_CONTEXT', locator: indicator + ' year-over-year commentary', excerpt }] : [];
+    });
+    if (!commentary.length) throw new Error('A year-over-year official explanation could not be read.');
+    return { ...base, month, observations: [], commentary };
   }
 
   const indicator = candidate.kind === 'cpi' ? 'CPI' : 'PPI';
@@ -139,28 +143,55 @@ export function extractDocument(candidate: Candidate, html: string, fetchedAt = 
   ] };
 }
 
-export async function fetchOfficial(url: string) {
-  const response = await fetch(url, {
-    signal: AbortSignal.timeout(12_000),
-    headers: { accept: 'text/html,application/xhtml+xml', 'user-agent': 'ChinaMacroFlashNotes/1.0' },
-  });
-  if (!response.ok) throw new Error('HTTP ' + response.status);
-  const bytes = await response.arrayBuffer();
-  const contentType = response.headers.get('content-type') ?? '';
-  const encoding = /charset\s*=\s*['"]?([\w-]+)/i.exec(contentType)?.[1] ?? 'utf-8';
-  return new TextDecoder(encoding).decode(bytes);
+function articleDate($: ReturnType<typeof load>, hint?: string) {
+  const values = [
+    clean($('#shijian').text()), $('meta[name="PubDate"]').attr('content'),
+    clean($('.xilan_titf').text()), $('meta[name="publishdate"]').attr('content'),
+    clean($('.time, .date').first().text()), hint,
+  ];
+  return publishedAt(values.find((value) => value && /\d{4}[-/]\d{1,2}[-/]\d{1,2}/.test(value)) ?? '');
+}
+
+export function extractSupportingArticle(publisher: Publisher, html: string) {
+  const $ = load(html);
+  const title = clean($('meta[name="ArticleTitle"]').attr('content') ?? $('h1').first().text() ?? '');
+  const root = $('#zoom, .trs_editor_view, .article, .article-content').first();
+  const paragraphs = root.find('p').toArray().map((node) => clean($(node).text())).filter(Boolean);
+  if (!title || !paragraphs.length) throw new Error('The official supporting article could not be read.');
+  return { title, publishedAt: articleDate($), paragraphs };
+}
+
+export async function fetchOfficial(url: string, publisher: Publisher, timeout = 12_000) {
+  let next = officialUrl(url, publisher);
+  const signal = AbortSignal.timeout(timeout);
+  for (let attempt = 0; next && attempt < 4; attempt += 1) {
+    const response = await fetch(next, {
+      signal, redirect: 'manual',
+      headers: { accept: 'text/html,application/xhtml+xml', 'user-agent': 'ChinaMacroFlashNotes/1.0' },
+    });
+    if (response.status >= 300 && response.status < 400) {
+      const location = response.headers.get('location');
+      next = location ? officialUrl(location, publisher, next) : null;
+      continue;
+    }
+    if (!response.ok) throw new Error('HTTP ' + response.status);
+    const bytes = await response.arrayBuffer();
+    const encoding = /charset\s*=\s*['"]?([\w-]+)/i.exec(response.headers.get('content-type') ?? '')?.[1] ?? 'utf-8';
+    return new TextDecoder(encoding).decode(bytes);
+  }
+  throw new Error('The source redirected outside its official site or redirected too many times.');
 }
 
 export async function discoverSource(publisher: Publisher) {
   const list = sourceLists[publisher];
-  const recent = fetchOfficial(list).then((html) => discoverArticles(html, list, publisher));
+  const recent = fetchOfficial(list, publisher).then((html) => discoverArticles(html, list, publisher));
   if (publisher === 'PBOC') {
     const candidates = await recent;
     if (!candidates.length) throw new Error('No financial statistics reports were found on the official index.');
     return candidates.slice(0, 6);
   }
   const olderLists = [1, 2, 3, 4].map((page) => new URL('index_' + page + '.html', list).href);
-  const optionalLists = [...olderLists, priceInterpretations].map((url) => fetchOfficial(url)
+  const optionalLists = [...olderLists, priceInterpretations].map((url) => fetchOfficial(url, publisher)
     .then((html) => discoverArticles(html, url, 'NBS')).catch(() => []));
   const [candidates, ...supporting] = await Promise.all([recent, ...optionalLists]);
   const articles = [...new Map([...candidates, ...supporting.flat()].map((item) => [item.url, item])).values()];
