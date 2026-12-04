@@ -3,7 +3,10 @@ import { test } from 'node:test';
 import {
   buildFacts, definitionFor, evaluateMacroSignal, shiftMonth, type DocumentKind, type Indicator, type SourceDocument,
 } from '../src/domain.ts';
+import { macroBasis, macroSnapshot, type MacroId, type MacroReading } from '../src/macro.ts';
 import { researchInterpretation } from '../src/server/deepseek.ts';
+import { parseMarket } from '../src/server/macro-market.ts';
+import { parseMacroArticle } from '../src/server/macro-sources.ts';
 
 function release(kind: DocumentKind, indicator: Indicator, month: string, value: string): SourceDocument {
   return {
@@ -14,6 +17,49 @@ function release(kind: DocumentKind, indicator: Indicator, month: string, value:
       definition: definitionFor(indicator, month), locator: 'Opening paragraph', excerpt: 'Official reading' }],
   };
 }
+
+test('keeps combined periods and uses the last published fixing across non-trading days', () => {
+  const activity = parseMacroArticle('activity', 'https://www.stats.gov.cn/', `
+    <meta name="ArticleTitle" content="1—2月份国民经济起步有力、开局良好">
+    <meta name="PubDate" content="2026-03-16 10:00:00">
+    <p>1—2月份，全国固定资产投资（不含农户）52721亿元，同比增长1.8%。</p>
+    <p>1—2月份，货物进出口总额77321亿元，同比增长18.3%。其中，出口46178亿元，增长19.2%；进口31143亿元，增长17.1%。</p>`);
+  assert.deepEqual(activity.values.map((row) => [row.indicator, row.value, row.periodStart, row.periodEnd]), [
+    ['INVESTMENT_YTD', '1.8', '2026-01-01', '2026-02-28'],
+    ['EXPORTS_YOY', '19.2', '2026-01-01', '2026-02-28'],
+    ['IMPORTS_YOY', '17.1', '2026-01-01', '2026-02-28'],
+  ]);
+  const [fixing] = parseMarket('parity', 'https://www.chinamoney.com.cn/', JSON.stringify({
+    data: { searchlist: ['EUR/CNY', 'USD/CNY'], pageTotal: 1 },
+    records: [
+      { date: '2026-10-30', values: ['7.901', '6.7138'] },
+      { date: '2026-10-29', values: ['7.905', '6.72'] },
+    ],
+  }));
+  assert.deepEqual(fixing.values.map((row) => [row.periodEnd, row.value]), [['2026-10-30', '6.7138']]);
+});
+
+test('derives spreads only from aligned periods and available inputs', () => {
+  const reading = (indicator: MacroId, value: string, periodStart: string, periodEnd: string, availableAt = periodEnd): MacroReading =>
+    ({ indicator, ...macroBasis(indicator), value, periodStart, periodEnd, availableAt, locator: '', excerpt: '', sources: [] });
+  const data = [
+    reading('BUDGET_REVENUE_YTD', '4.9', '2026-01-01', '2026-10-31', '2026-11-20'),
+    reading('BUDGET_SPENDING_YTD', '1', '2026-10-01', '2026-10-31', '2026-11-20'),
+    reading('DR007', '1.52', '2026-10-30', '2026-10-30'),
+    reading('REPO_7D', '1.4', '2026-10-29', '2026-10-29'),
+    reading('CGB_1Y', '1.1714', '2026-10-30', '2026-10-30'),
+    reading('CGB_10Y', '1.65', '2026-10-30', '2026-10-30'),
+  ];
+  const missingPair = macroSnapshot('2026-10', '2026-11-20', data);
+  assert.ok(!missingPair.readings.some(({ indicator }) => indicator === 'BUDGET_GAP' || indicator === 'DR007_GAP'));
+  const aligned = [...data.filter(({ indicator }) => indicator !== 'BUDGET_SPENDING_YTD'),
+    reading('BUDGET_SPENDING_YTD', '1', '2026-01-01', '2026-10-31', '2026-11-20'),
+    reading('REPO_7D', '1.4', '2026-10-30', '2026-10-30')];
+  assert.ok(macroSnapshot('2026-10', '2026-11-19', aligned).missing.includes('BUDGET_SPENDING_YTD'));
+  const result = macroSnapshot('2026-10', '2026-11-20', aligned);
+  const value = (id: MacroId) => result.readings.find(({ indicator }) => indicator === id)?.value;
+  assert.deepEqual([value('BUDGET_GAP'), value('DR007_GAP'), value('CGB_SLOPE')], ['-3.9', '12', '47.86']);
+});
 
 test('computes the signed price spread and compares only an adjacent compatible month', () => {
   const current = [

@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { releaseEvidence, type Evidence, type NoteFacts, type Publisher } from '../domain.ts';
+import { publicationTime } from '../macro.ts';
 import { deepSeekHeaders, deepSeekUrl } from './deepseek.ts';
 import { extractDocument, extractSupportingArticle, fetchOfficial, officialUrl } from './sources.ts';
 
@@ -45,8 +46,7 @@ export const searchDeepSeek: Search = async (query) => {
 };
 
 function onOrBefore(date: string, cutoff: string) {
-  return date.length === 10 || cutoff.length === 10
-    ? date.slice(0, 10) <= cutoff.slice(0, 10) : Date.parse(date) <= Date.parse(cutoff);
+  return publicationTime(date) <= publicationTime(cutoff);
 }
 
 function policyInWindow(publishedAt: string, cutoff: string) {
@@ -65,8 +65,8 @@ export async function getContext(
   read: ReadOfficial = (url, publisher) => fetchOfficial(url, publisher, 8_000),
 ) {
   const publisher: Publisher = topic === 'policy_context' || facts.series === 'money' ? 'PBOC' : 'NBS';
-  const cutoff = facts.evidence.filter(({ kind }) => kind === 'reading')
-    .map(({ publishedAt }) => publishedAt).sort().at(-1);
+  const cutoff = facts.asOf ?? facts.evidence.filter(({ id }) => id === facts.left.indicator || id === facts.right.indicator)
+    .map(({ publishedAt }) => publishedAt).sort((a, b) => publicationTime(a) - publicationTime(b)).at(-1);
   if (!cutoff) return { publisher, evidence: [], result: 'The release date is unavailable.' };
   if (topic === 'definitions') {
     const evidence = definitionCards.filter((item) => item.publisher === publisher && onOrBefore(item.publishedAt, cutoff)
@@ -76,7 +76,7 @@ export async function getContext(
 
   const local = [...facts.evidence, ...cached].filter((item) => topic === 'policy_context'
     ? item.kind === 'policy' && policyInWindow(item.publishedAt, cutoff)
-    : item.kind === 'commentary' && item.month === facts.month && onOrBefore(item.publishedAt, cutoff));
+    : item.publisher === publisher && item.kind === 'commentary' && item.month === facts.month && onOrBefore(item.publishedAt, cutoff));
   const unique = [...new Map(local.sort((a, b) => a.publishedAt.localeCompare(b.publishedAt))
     .map((item) => [item.id, item])).values()];
   const needed = topic === 'release_drivers' && facts.series === 'prices' ? 2 : 1;

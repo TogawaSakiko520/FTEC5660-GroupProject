@@ -123,6 +123,20 @@ td:last-child { text-align: right; }
 .table-release strong, .table-release div span { display: block; }
 .table-release div span { color: var(--muted); font-size: .8rem; }
 .table-release .series-icon { width: 34px; height: 34px; }
+
+.macro-monitor { margin-top: 16px; }
+.macro-review-link { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; padding: 14px 19px; }
+.macro-review-link .status { margin-left: 6px; }
+.macro-missing { color: var(--muted); margin: 0 19px 12px; font-size: .88rem; }
+.macro-missing summary { cursor: pointer; }
+.macro-table .macro-group { color: var(--teal); text-transform: none; letter-spacing: 0; }
+.macro-table td { vertical-align: top; }
+.macro-table td small { display: block; color: var(--muted); line-height: 1.35; font-size: .76rem; margin-top: 3px; }
+.macro-value { font-weight: 650; font-variant-numeric: tabular-nums; }
+.macro-table .macro-value small { font-weight: 450; }
+.macro-table .text-button { font-size: inherit; padding: 0; }
+.review-macro { padding-bottom: 12px; }
+.review-macro h2 { margin: 12px 19px; }
 .empty-state { min-height: 200px; padding: 28px 20px 30px; display: grid; justify-items: center; align-content: center; gap: 5px; text-align: center; }
 .empty-state svg { color: #5d708a; margin-bottom: 5px; }
 .empty-state p { color: var(--muted); max-width: 410px; }
@@ -217,7 +231,15 @@ body:has(.print-report) { background: #fff; }
 .print-references { color: var(--teal); font-weight: 680; }
 .print-sources { padding-left: 19px; margin-block: 6px; }
 .print-sources li { margin-bottom: 3px; }
-@page { size: A4; margin: 15mm 15mm 14mm; }
+.print-excerpt { color: #4d6076; white-space: pre-wrap; }
+.print-report .macro-table th, .print-report .macro-table td { padding: 5px 7px; white-space: normal; }
+.print-report .macro-table table { font-size: .82rem; }
+.print-report .macro-table small { font-size: .71rem; }
+@page {
+  size: A4;
+  margin: 15mm 15mm 14mm;
+  @bottom-center { content: counter(page) ' / ' counter(pages); font-size: 8pt; color: #4d6076; }
+}
 @media print {
   :root, body { background: #fff; }
   .print-report { width: 100%; margin: 0; font-size: .82rem; line-height: 1.38; print-color-adjust: exact; -webkit-print-color-adjust: exact; }
@@ -226,4 +248,7 @@ body:has(.print-report) { background: #fff; }
   .print-report .chart-plot canvas { max-width: 100%; max-height: 100%; }
   .print-report .readings { break-inside: avoid; }
   .print-sources li { break-inside: avoid; }
+  .print-report .macro-table { overflow: visible; }
+  .print-report .macro-table tr { break-inside: avoid; }
+  .print-report .macro-table tr:has(.macro-group) { break-after: avoid; }
 }

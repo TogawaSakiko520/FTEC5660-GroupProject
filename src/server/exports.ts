@@ -2,21 +2,15 @@ import { chromium, type Browser } from 'playwright';
 import { strToU8, zipSync } from 'fflate';
 import {
   analysisLead, displayPublished, formatSigned, indicatorNames, methodLabel, monthLabel, publisherNames,
-  researchSections, researchVersionLabel, seriesDefinitions, signalLabels, type NoteDetail,
+  researchSections, researchVersionLabel, seriesDefinitions, signalLabels, type NoteDetail, type NoteFacts,
 } from '../domain.ts';
+import { macroIndicators, macroPeriodLabel, macroTitle, macroValueLabel, type MacroReading } from '../macro.ts';
 
 const escapeMarkdown = (text: string) => text.replace(/[\\\x60*_[\]<>|]/g, '\\$&').replace(/\r?\n/g, ' ');
 
-export function renderMarkdown(note: NoteDetail) {
-  const { facts, interpretation, approvedAt, createdAt } = note.current;
-  const { title, formula } = seriesDefinitions[note.series];
-  const unresolved = interpretation.figureChecks?.filter(({ status }) => status === 'unlocated') ?? [];
-  const report = [
-    '# ' + title + ' | ' + monthLabel(note.month),
-    '',
-    (note.mode === 'replay' ? 'Historical replay · ' : '') + researchVersionLabel(note.current)
-      + ' · ' + displayPublished(approvedAt ?? createdAt) + ' · ' + methodLabel(interpretation.method),
-    '',
+function flashReadings(facts: NoteFacts) {
+  const { formula } = seriesDefinitions[facts.series];
+  return [
     '## Key readings',
     '',
     '| Indicator | Year-over-year | Definition | Evidence |',
@@ -40,17 +34,52 @@ export function renderMarkdown(note: NoteDetail) {
         + point.sources.map(({ indicator, url }) => '[' + indicator + '](' + url + ')').join(' · '),
     ]),
     '',
+  ];
+}
+
+function macroTable(readings: MacroReading[]) {
+  return [
+    '| Group | Indicator | Value | Period | Basis | Evidence |',
+    '| --- | --- | ---: | --- | --- | --- |',
+    ...readings.map((row) => {
+      const [label, group] = macroIndicators[row.indicator];
+      return '| ' + group + ' | ' + label + ' | ' + macroValueLabel(row) + (row.detail ? ' (' + row.detail + ')' : '')
+        + ' | ' + macroPeriodLabel(row) + ' | ' + row.basis + ' | '
+        + row.sources.map(({ id }) => '[' + id + '](#sources)').join(' · ') + ' |';
+    }),
+    '',
+  ];
+}
+
+export function renderMarkdown(note: NoteDetail) {
+  const { facts, interpretation, approvedAt, createdAt } = note.current;
+  const title = facts.series === 'macro' ? macroTitle : seriesDefinitions[facts.series].title;
+  const unresolved = interpretation.figureChecks?.filter(({ status }) => status === 'unlocated') ?? [];
+  const report = [
+    '# ' + title + ' | ' + monthLabel(note.month),
+    '',
+    (note.mode === 'replay' ? 'Historical replay · ' : '') + researchVersionLabel(note.current)
+      + ' · ' + displayPublished(approvedAt ?? createdAt) + ' · ' + methodLabel(interpretation.method),
+    '',
+    ...(facts.asOf ? [(facts.series === 'macro' ? 'Evidence available through ' : 'Context available through ')
+      + displayPublished(facts.asOf), ''] : []),
+    ...(facts.series === 'macro' ? [] : flashReadings(facts)),
     '## Interpretation',
     '',
     ...interpretation.paragraphs.flatMap(({ text, evidenceIds }, index) => [
       ...(interpretation.format === 'research' ? ['### ' + researchSections[index], ''] : []),
-      (interpretation.format === 'research' && index === 0 ? analysisLead(facts) + ' ' : '')
+      (facts.series !== 'macro' && interpretation.format === 'research' && index === 0 ? analysisLead(facts) + ' ' : '')
         + escapeMarkdown(text) + ' ' + evidenceIds.map((id) => '[' + id + '](#sources)').join(' '), '',
     ]),
+    ...(facts.series === 'macro' ? [
+      '## Monthly indicators', '', ...macroTable(facts.readings),
+      ...(facts.missing.length ? ['Missing readings: ' + facts.missing.map((id) => macroIndicators[id][0]).join(', ') + '.', ''] : []),
+    ] : facts.macroReadings?.length ? ['## Supporting macro indicators', '', ...macroTable(facts.macroReadings)] : []),
     '## Sources',
     '',
-    ...facts.evidence.map((source) => '- **' + source.id + '** — [' + publisherNames[source.publisher] + '](' + source.url
-      + '), ' + displayPublished(source.publishedAt) + '. ' + source.locator + '.'),
+    ...facts.evidence.flatMap((source) => ['- **' + source.id + '** — [' + publisherNames[source.publisher] + '](' + source.url
+      + '), ' + displayPublished(source.publishedAt) + '. ' + source.locator + '.', '',
+      ...source.excerpt.split(/\r?\n/).map((line) => '  > ' + escapeMarkdown(line)), '']),
     '',
     ...(unresolved.length ? ['### Figures without a located source', '', ...unresolved.map((entry) =>
       '- ' + escapeMarkdown(entry.draftValue) + ' — ' + escapeMarkdown(entry.evidenceId) + ', paragraph ' + (entry.paragraph + 1)), ''] : []),
@@ -71,6 +100,17 @@ export class Exporter {
   }
 
   async render(origin: string, note: NoteDetail, format: 'pdf' | 'markdown') {
+    const name = 'china-' + note.series + '-' + note.month + '-v' + note.current.number + '-r' + note.current.revision;
+    const markdownPackage = (chart?: Uint8Array) => ({
+      body: Buffer.from(zipSync({
+        [name + '.md']: strToU8(renderMarkdown(note)),
+        ...(chart ? { 'spread-trend.png': chart } : {}),
+        'research-data.json': strToU8(JSON.stringify({ noteId: note.id, mode: note.mode, ...note.current }, null, 2) + '\n'),
+      })),
+      name: name + '-markdown.zip',
+      type: 'application/zip',
+    });
+    if (format === 'markdown' && note.series === 'macro') return markdownPackage();
     const browser = await this.startBrowser();
     const context = await browser.newContext({ viewport: { width: 1000, height: 1200 }, deviceScaleFactor: 2 });
     try {
@@ -80,18 +120,11 @@ export class Exporter {
       await page.goto(origin + '/print/' + note.id + '/' + note.current.id, { waitUntil: 'load' });
       await page.locator('[data-print-ready="true"]').waitFor({ timeout: 12_000 });
       await page.evaluate(() => document.fonts.ready.then(() => undefined));
-      const name = 'china-' + note.series + '-' + note.month + '-v' + note.current.number + '-r' + note.current.revision;
       if (format === 'pdf') {
         const body = await page.pdf({ format: 'A4', printBackground: true, preferCSSPageSize: true });
         return { body, name: name + '.pdf', type: 'application/pdf' };
       }
-      const chart = await page.locator('[data-report-chart]').screenshot({ animations: 'disabled' });
-      const body = Buffer.from(zipSync({
-        [name + '.md']: strToU8(renderMarkdown(note)),
-        'spread-trend.png': chart,
-        'research-data.json': strToU8(JSON.stringify({ noteId: note.id, mode: note.mode, ...note.current }, null, 2) + '\n'),
-      }));
-      return { body, name: name + '-markdown.zip', type: 'application/zip' };
+      return markdownPackage(await page.locator('[data-report-chart]').screenshot({ animations: 'disabled' }));
     } finally {
       await context.close();
     }

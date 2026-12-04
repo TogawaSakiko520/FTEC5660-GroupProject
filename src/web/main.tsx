@@ -6,15 +6,30 @@ import {
 } from 'lucide-react';
 import {
   analysisLead, displayPublished, formatSigned, methodLabel, monthLabel, paragraphLimit, publisherNames,
-  researchSections, seriesDefinitions, signalLabels,
-  type CheckResult, type Mode, type NoteDetail, type Paragraph, type ReleaseRow, type Series,
+  researchSections, seriesDefinitions, shiftMonth, signalLabels,
+  type CheckResult, type Mode, type NoteDetail, type Paragraph, type ReleaseRow, type ReportSeries,
 } from '../domain.ts';
+import { chinaDate, macroTitle, monthlyRequired, type MacroView } from '../macro.ts';
+import { MacroReadings, MissingMacroReadings } from './macro.tsx';
 import { KeyReadings, PrintableReport, SpreadChart, TrendSources } from './report.tsx';
 import './styles.css';
 
 type Page = 'releases' | 'sources';
-type RecentReleases = { rows: ReleaseRow[]; checks: CheckResult[]; checking: boolean; replayMonths: string[] };
-const emptyReleases: RecentReleases = { rows: [], checks: [], checking: false, replayMonths: ['2026-10', '2026-09', '2026-08'] };
+type RecentReleases = {
+  rows: ReleaseRow[]; checks: CheckResult[]; checking: boolean; replayMonths: string[]; macroMonths: string[];
+};
+const emptyReleases: RecentReleases = {
+  rows: [], checks: [], checking: false, replayMonths: ['2026-10', '2026-09', '2026-08'], macroMonths: [],
+};
+const sourceLinks = {
+  NBS: 'https://www.stats.gov.cn/sj/zxfb/',
+  PBOC: 'https://www.pbc.gov.cn/diaochatongjisi/116219/116225/index.html',
+  MOF: 'https://gks.mof.gov.cn/tongjishuju/',
+  SAFE: 'https://www.safe.gov.cn/safe/whcb/index.html',
+  CFETS: 'https://www.chinamoney.com.cn/english/bmkidxrud/',
+  CHINABOND: 'https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/more?locale=en_US',
+  TMA: 'https://www.tma.org.hk/',
+};
 
 async function api<T>(path: string, request: { method?: string; body?: unknown } = {}): Promise<T> {
   const result = await fetch(path, {
@@ -36,27 +51,26 @@ function Status({ label }: { label: string }) {
   return <span className={'status ' + tone}><i />{label}</span>;
 }
 
-function SeriesIcon({ series }: { series: Series }) {
+function SeriesIcon({ series }: { series: ReportSeries }) {
   return <span className={'series-icon ' + series}>
-    {series === 'prices' ? <ChartNoAxesCombined size={19} /> : <Database size={19} />}
+    {series === 'prices' ? <ChartNoAxesCombined size={19} /> : series === 'money' ? <Database size={19} /> : <FileText size={19} />}
   </span>;
 }
 
 function SourceHealth({ checks }: { checks: CheckResult[] }) {
   return <section className="panel source-panel">
     <div className="panel-header"><div><h2>Official sources</h2><p>Last check and processing status</p></div></div>
-    {(['NBS', 'PBOC'] as const).map((publisher) => {
+    {(['NBS', 'PBOC', 'MOF', 'SAFE', 'CFETS', 'CHINABOND', 'TMA'] as const).map((publisher) => {
       const check = checks.find((item) => item.publisher === publisher);
-      const url = publisher === 'NBS' ? 'https://www.stats.gov.cn/sj/zxfb/'
-        : 'https://www.pbc.gov.cn/diaochatongjisi/116219/116225/index.html';
       return <div className="source-row" key={publisher}>
         <div className="source-url">
-          <a href={url} target="_blank" rel="noreferrer">{publisherNames[publisher]} <ArrowUpRight size={15} /></a>
-          <Status label={!check ? 'Not checked' : check.errors.length ? 'Needs attention' : 'Connected'} />
+          <a href={sourceLinks[publisher]} target="_blank" rel="noreferrer">{publisherNames[publisher]} <ArrowUpRight size={15} /></a>
+          <Status label={!check ? publisher === 'TMA' ? 'Feed unavailable' : 'Not checked'
+            : check.errors.length ? 'Needs attention' : 'Connected'} />
         </div>
         {check && <p>{check.articles} relevant releases read · {displayPublished(check.checkedAt)}</p>}
         {!!check?.errors.length && <details><summary>{check.errors.length} source issue{check.errors.length > 1 ? 's' : ''}</summary>
-          <ul>{check.errors.map((error) => <li key={error}>{error}</li>)}</ul>
+          <ul>{check.errors.map((error, index) => <li key={index}>{error}</li>)}</ul>
         </details>}
         {!!check?.activity?.length && <details open className="agent-activity"><summary>Agent tool activity</summary>
           <ul>{check.activity.map((entry, index) => <li key={index}>
@@ -66,6 +80,47 @@ function SourceHealth({ checks }: { checks: CheckResult[] }) {
         </details>}
       </div>;
     })}
+  </section>;
+}
+
+function MacroMonitor({ mode, replayMonth, recent, openNote }: {
+  mode: Mode; replayMonth: string; recent: RecentReleases; openNote: (id: number) => void;
+}) {
+  const [monthOverride, setMonthOverride] = useState('');
+  const [snapshot, setSnapshot] = useState<MacroView>();
+  const [error, setError] = useState('');
+  const fallback = shiftMonth(chinaDate(new Date()).slice(0, 7), -1);
+  const defaultMonth = mode === 'replay' ? replayMonth : recent.rows[0]?.month ?? recent.macroMonths[0] ?? fallback;
+  const months = [...new Set([defaultMonth, ...recent.rows.map(({ month }) => month), ...recent.macroMonths])].sort().reverse();
+  const month = months.includes(monthOverride) ? monthOverride : defaultMonth;
+  const current = snapshot?.month === month ? snapshot : undefined;
+  useEffect(() => {
+    let active = true;
+    setError('');
+    void api<MacroView>('/api/macro?mode=' + mode + '&month=' + month)
+      .then((result) => { if (active) setSnapshot(result); })
+      .catch((failure) => { if (active) setError(failure.message); });
+    return () => { active = false; };
+  }, [mode, month, recent]);
+
+  return <section className="panel macro-monitor">
+    <div className="panel-header">
+      <div><h2>Macro indicators</h2><p>{current
+        ? (monthlyRequired.length - current.missing.length) + ' of ' + monthlyRequired.length + ' required readings available'
+        : 'Track published readings by reference month'}</p></div>
+      <select aria-label="Macro reference month" value={month} onChange={(event) => setMonthOverride(event.target.value)}>
+        {months.map((value) => <option key={value} value={value}>{monthLabel(value)}</option>)}
+      </select>
+    </div>
+    {error && <p className="notice" role="alert">{error}</p>}
+    {current && <div className="macro-content">
+      <div className="macro-review-link">
+        <div><strong>{macroTitle}</strong> <Status label={current.approved ? 'Approved' : current.noteId ? 'Research ready' : 'Waiting for data'} /></div>
+        {current.noteId && <button className="button secondary compact" onClick={() => openNote(current.noteId!)}>Open monthly review</button>}
+      </div>
+      <MissingMacroReadings indicators={current.missing} />
+      <MacroReadings readings={current.groups.flatMap(({ readings }) => readings)} />
+    </div>}
   </section>;
 }
 
@@ -127,7 +182,8 @@ function Review({ note, setNote, onBack, onChange }: {
     <button type="button" className="back-link" onClick={onBack}>Release monitor</button>
     <header className="page-title review-title">
       <div><div className="caption"><SeriesIcon series={note.series} /> {monthLabel(note.month)}</div>
-        <h1>{seriesDefinitions[note.series].title}</h1></div>
+        <h1>{facts.series === 'macro' ? macroTitle : seriesDefinitions[facts.series].title}</h1>
+        {facts.asOf && <p>{facts.series === 'macro' ? 'Evidence' : 'Context'} available through {displayPublished(facts.asOf)}</p>}</div>
       <div className="research-actions">
         <div className="action-row">
           <select aria-label="Note version" value={current.id} onChange={(event) => void openVersion(Number(event.target.value))}>
@@ -148,20 +204,23 @@ function Review({ note, setNote, onBack, onChange }: {
     {message && <div className="notice" role="alert"><CircleAlert size={18} />{message}</div>}
     <div className="review-grid">
       <section className="panel review-main">
-        <div className="panel-header"><div><h2>Key readings</h2><p>Official year-over-year rates and calculated spread</p></div></div>
-        <KeyReadings facts={facts} />
-        {facts.signal && <p className="rule-signal" title={facts.signal.summary}>
-          <strong>Rule signal</strong> · {signalLabels[facts.signal.code]}
-        </p>}
-        <div className="graph-section"><h3>Six-month spread</h3><SpreadChart facts={facts} />
-          <details className="trend-details"><summary>Trend data and sources</summary><TrendSources facts={facts} /></details>
-        </div>
+        {facts.series !== 'macro' && <>
+          <div className="panel-header"><div><h2>Key readings</h2><p>Official year-over-year rates and calculated spread</p></div></div>
+          <KeyReadings facts={facts} />
+          {facts.signal && <p className="rule-signal" title={facts.signal.summary}>
+            <strong>Rule signal</strong> · {signalLabels[facts.signal.code]}
+          </p>}
+          <div className="graph-section"><h3>Six-month spread</h3><SpreadChart facts={facts} />
+            <details className="trend-details"><summary>Trend data and sources</summary><TrendSources facts={facts} /></details>
+          </div>
+        </>}
         <div className="interpretation">
           <div className="interpretation-title"><h2>Interpretation</h2>
-            <span className="method" title={interpretation.fallbackReason}>{methodLabel(interpretation.method)}</span></div>
+            <span className="method" title={interpretation.fallbackReason}>{methodLabel(interpretation.method)}
+              {interpretation.generationMs !== undefined && ' · ' + (interpretation.generationMs / 1000).toFixed(2) + ' s'}</span></div>
           {paragraphs.map((paragraph, index) => <div className="paragraph" key={index}>
             {interpretation.format === 'research' && <h3>{researchSections[index]}</h3>}
-            {interpretation.format === 'research' && index === 0 && <p className="assessment-lead">{analysisLead(facts)}</p>}
+            {facts.series !== 'macro' && interpretation.format === 'research' && index === 0 && <p className="assessment-lead">{analysisLead(facts)}</p>}
             {editing ? <textarea aria-label={'Interpretation paragraph ' + (index + 1)} rows={4} maxLength={paragraphLimit} value={paragraph.text}
               onChange={(event) => setParagraphs((all) => all.map((entry, position) => position === index ? { ...entry, text: event.target.value } : entry))} />
               : <p>{paragraph.text}</p>}
@@ -181,6 +240,12 @@ function Review({ note, setNote, onBack, onChange }: {
           </div>
           {dirty && <p className="muted">Downloads use the saved version.</p>}
         </div>
+        {facts.series === 'macro' ? <section className="review-macro">
+          <h2>Monthly indicators</h2><MissingMacroReadings indicators={facts.missing} />
+          <MacroReadings readings={facts.readings} onEvidence={setSelectedSource} />
+        </section> : !!facts.macroReadings?.length && <section className="review-macro">
+          <h2>Supporting macro indicators</h2><MacroReadings readings={facts.macroReadings} onEvidence={setSelectedSource} />
+        </section>}
       </section>
       <aside className="panel evidence-panel">
         <div className="panel-header"><div><h2>Source evidence</h2><p>Original publication excerpts</p></div><BookOpen size={19} /></div>
@@ -192,7 +257,7 @@ function Review({ note, setNote, onBack, onChange }: {
           <p className="muted">{displayPublished(source.publishedAt)}</p>
           <p className="evidence-locator">{source.locator}</p>
           {source.summary && <p className="evidence-locator">{source.summary}</p>}
-          <blockquote lang="zh-CN">{source.excerpt}</blockquote>
+          <blockquote lang={/\p{Script=Han}/u.test(source.excerpt) ? 'zh-CN' : 'en'}>{source.excerpt}</blockquote>
           <a className="source-original" href={source.url} target="_blank" rel="noreferrer">Open official release <ArrowUpRight size={16} /></a>
         </div>
         {!!interpretation.figureChecks?.some(({ status }) => status !== 'located') && <details open className="figure-checks">
@@ -340,6 +405,8 @@ function App() {
                   {mode === 'live' && <button className="button secondary" onClick={() => changeMode('replay')}>Open historical replay</button>}
                 </div>}
               </section>
+              <MacroMonitor key={mode + ':' + (mode === 'replay' ? replayMonth : '')} mode={mode} replayMonth={replayMonth}
+                recent={recent} openNote={(id) => void openNote(id)} />
             </>}
           </>}
       </main>

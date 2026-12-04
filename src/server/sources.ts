@@ -10,6 +10,11 @@ import {
 export const sourceLists = {
   NBS: 'https://www.stats.gov.cn/sj/zxfb/',
   PBOC: 'https://www.pbc.gov.cn/diaochatongjisi/116219/116225/index.html',
+  MOF: 'https://www.mof.gov.cn/zhengwuxinxi/redianzhuanti/quanguocaizhengshouzhiqingkuang/',
+  SAFE: 'https://www.safe.gov.cn/safe/whcb/index.html',
+  CFETS: 'https://www.chinamoney.com.cn/english/bmkidxrud/',
+  CHINABOND: 'https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/more',
+  TMA: 'https://www.tma.org.hk/',
 } as const;
 
 const priceInterpretations = 'https://www.stats.gov.cn/sj/sjjd/';
@@ -20,7 +25,7 @@ const clean = (value: string) => value.replace(/\s+/g, ' ').trim();
 const matchText = (value: string) => clean(value).normalize('NFKC');
 const formatMonth = (year: string, month: string) => year + '-' + month.padStart(2, '0');
 
-function publishedAt(raw: string) {
+export function publishedAt(raw: string) {
   const match = raw.match(/(\d{4})[-/](\d{1,2})[-/](\d{1,2})(?:\s+(\d{2}):(\d{2})(?::(\d{2}))?)?/);
   if (!match) throw new Error('The official publication date could not be read.');
   const [, year, month, day, hour, minute, second] = match;
@@ -37,14 +42,16 @@ function classify(title: string, publisher: Publisher): DocumentKind | null {
   return null;
 }
 
-export function officialUrl(href: string, publisher: Publisher, base: string = sourceLists[publisher]) {
+export function officialUrl(href: string, publisher: Publisher, base: string = sourceLists[publisher], keepQuery = false) {
   try {
     const url = new URL(href, base);
-    if (url.hostname !== new URL(sourceLists[publisher]).hostname || !['https:', 'http:'].includes(url.protocol)
+    const hosts = publisher === 'MOF' ? ['www.mof.gov.cn', 'gks.mof.gov.cn']
+      : [new URL(sourceLists[publisher]).hostname];
+    if (!hosts.includes(url.hostname) || !['https:', 'http:'].includes(url.protocol)
       || url.port || url.username || url.password) return null;
     url.protocol = 'https:';
     url.hash = '';
-    url.search = '';
+    if (!keepQuery) url.search = '';
     return url.href;
   } catch {
     return null;
@@ -161,17 +168,18 @@ export function extractSupportingArticle(publisher: Publisher, html: string) {
   return { title, publishedAt: articleDate($), paragraphs };
 }
 
-export async function fetchOfficial(url: string, publisher: Publisher, timeout = 12_000) {
-  let next = officialUrl(url, publisher);
+export async function fetchOfficial(url: string, publisher: Publisher, timeout = 12_000, keepQuery = false,
+  method: 'GET' | 'POST' = 'GET') {
+  let next = officialUrl(url, publisher, undefined, keepQuery);
   const signal = AbortSignal.timeout(timeout);
   for (let attempt = 0; next && attempt < 4; attempt += 1) {
     const response = await fetch(next, {
-      signal, redirect: 'manual',
-      headers: { accept: 'text/html,application/xhtml+xml', 'user-agent': 'ChinaMacroFlashNotes/1.0' },
+      signal, redirect: 'manual', method,
+      headers: { accept: 'text/html,application/xhtml+xml,application/json', 'user-agent': 'ChinaMacroFlashNotes/1.0' },
     });
     if (response.status >= 300 && response.status < 400) {
       const location = response.headers.get('location');
-      next = location ? officialUrl(location, publisher, next) : null;
+      next = location ? officialUrl(location, publisher, next, keepQuery) : null;
       continue;
     }
     if (!response.ok) throw new Error('HTTP ' + response.status);

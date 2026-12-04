@@ -1,9 +1,12 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { buildFacts } from '../src/domain.ts';
+import { macroSnapshot, type MacroId } from '../src/macro.ts';
 import { ResearchAgent } from '../src/server/agent.ts';
 import { OfficialCrawler } from '../src/server/crawler.ts';
 import type { Chat } from '../src/server/deepseek.ts';
+import { loadMacroReplay } from '../src/server/macro-crawler.ts';
+import { archiveMacro, readMacro } from '../src/server/macro-store.ts';
 import { extractDocument, loadReplay } from '../src/server/sources.ts';
 import { Store } from '../src/server/store.ts';
 import { ingest, Workflow } from '../src/server/workflow.ts';
@@ -52,10 +55,20 @@ test('fills a missing official release through the Agent, records context, and v
           assert.equal(input.signal.code, 'SIGNIFICANT_ANOMALY');
           assert.ok(messages.some((message) => message.role === 'tool' && message.content.includes(octoberPpi.url)));
         }
-        return { finish_reason: 'tool_calls', message: { tool_calls: [{
-          id: 'context', type: 'function', function: { name: 'get_context',
-            arguments: JSON.stringify({ topic: price ? 'policy_context' : 'release_drivers' }) },
-        }] } };
+        const call = (id: string, args: object) => ({
+          id, type: 'function' as const, function: { name: 'get_context', arguments: JSON.stringify(args) },
+        });
+        return { finish_reason: 'tool_calls', message: { tool_calls: [
+          call('context', { topic: price ? 'policy_context' : 'release_drivers' }),
+          ...(money ? [call('credit', { topic: 'macro_indicators', group: 'Money and credit' })] : []),
+        ] } };
+      }
+      if (money) {
+        const credit = messages.find((message) => message.role === 'tool' && message.tool_call_id === 'credit');
+        assert.ok(credit?.role === 'tool');
+        const payload = JSON.parse(credit.content);
+        assert.ok(payload.readings.some((reading: { indicator: string; value: string }) =>
+          reading.indicator === 'TSF_YOY' && reading.value === '7.2'));
       }
       const refs = input.series === 'prices' ? ['PPI', 'CPI'] : ['M1', 'M2'];
       const paragraphs = [
@@ -76,8 +89,10 @@ test('fills a missing official release through the Agent, records context, and v
           + '<meta name="PubDate" content="' + date + '"><div id="zoom"><p>会议研究货币政策和流动性安排。</p></div>';
       },
     });
-    const workflow = new Workflow(store, agent);
-    assert.deepEqual(await workflow.check(), { documents: documents.length, drafts: 6 });
+    const workflow = new Workflow(store, agent, { check: async () => ({ releases: [], checks: [] }) });
+    const firstCheck = await workflow.check();
+    assert.equal(firstCheck.documents, documents.length);
+    assert.equal((await store.releases('live')).filter(({ noteId }) => noteId).length, 6);
     assert.equal(checksNbs, 2);
     assert.deepEqual(new Set(fetched), new Set([future, valid]));
     const checks = await store.checks();
@@ -85,6 +100,8 @@ test('fills a missing official release through the Agent, records context, and v
       entry.tool === 'crawl_official_releases' && entry.sourceIds.includes('PPI'))));
     assert.ok(checks.some(({ activity }) => activity?.some((entry) =>
       entry.tool === 'get_context' && entry.result === 'No matching official evidence was located.')));
+    assert.ok(checks.some(({ activity }) => activity?.some((entry) =>
+      entry.tool === 'get_context' && entry.sourceIds.includes('MACRO_TSF_YOY'))));
     assert.deepEqual(await workflow.check(), { documents: 0, drafts: 0 });
     assert.equal(checksNbs, 3);
 
@@ -106,15 +123,80 @@ test('fills a missing official release through the Agent, records context, and v
     assert.deepEqual(await ingest(store, 'live', [revised], { agent: invalidAgent }), { documents: 1, drafts: 1 });
     const note = await store.note(price.noteId!);
     assert.equal(note.current.number, 2);
+    assert.equal(note.current.facts.series, 'prices');
     assert.equal(note.current.facts.gap, '4.9');
     assert.equal(note.current.interpretation.method, 'Template-generated');
     assert.equal(note.current.approvedAt, null);
-    assert.equal((await store.note(price.noteId!, original.id)).current.facts.gap, '5');
-    assert.ok((await store.note(price.noteId!, original.id)).current.approvedAt);
+    const approved = (await store.note(price.noteId!, original.id)).current;
+    assert.equal(approved.facts.series, 'prices');
+    assert.equal(approved.facts.gap, '5');
+    assert.ok(approved.approvedAt);
     await assert.rejects(store.review(price.noteId!, original.id, original.revision), { status: 409 });
     assert.deepEqual(await store.releases('replay'), []);
 
     const sourceWithWrongMonth = cpi.html.replace(/2026年10月份居民消费价格/g, '2026年11月份居民消费价格');
     assert.throws(() => extractDocument(cpi, sourceWithWrongMonth), /Missing or conflicting/);
+  } finally { await store.pool.end(); }
+});
+
+test('uses October source availability for first flashes and versions the monthly review on a fiscal correction', async () => {
+  const store = new Store(await cleanTestDatabase());
+  const month = '2026-10';
+  try {
+    const releases = await loadMacroReplay(month);
+    await archiveMacro(store, 'replay', releases);
+    const documents = await loadReplay(month, 'complete');
+    const at = (asOf: string) => ({ macro: { asOf, reviewMonths: [month] } });
+    await ingest(store, 'replay', documents, at('2026-11-19'));
+    const first = await store.currentNotes('replay');
+    assert.ok(!first.some(({ series }) => series === 'macro'));
+    const price = first.find(({ period, series }) => period === month && series === 'prices')!.facts;
+    const money = first.find(({ period, series }) => period === month && series === 'money')!.facts;
+    assert.equal(price.series, 'prices');
+    assert.equal(money.series, 'money');
+    assert.equal(price.gap, '5');
+    assert.equal(money.gap, '-2.7');
+    assert.ok(price.evidence.some(({ id }) => id === 'FX_RESERVES_CONTEXT'));
+    assert.deepEqual(price.macroReadings?.filter(({ indicator }) => ['PMI_ORDERS', 'PMI_INPUTS', 'CFETS_RMB'].includes(indicator))
+      .map(({ indicator, value }) => [indicator, value]), [['PMI_ORDERS', '49.4'], ['PMI_INPUTS', '56.8'], ['CFETS_RMB', '103.77']]);
+    assert.ok(!price.evidence.some(({ id }) => /TSF|BUDGET|RETAIL/.test(id)));
+    assert.ok(money.macroReadings?.some(({ indicator, value }) => indicator === 'TSF_YOY' && value === '7.2'));
+    const early = macroSnapshot(month, price.asOf!, await readMacro(store, 'replay'));
+    assert.ok(early.missing.includes('TSF_YOY') && early.missing.includes('RETAIL_YOY') && early.missing.includes('BUDGET_REVENUE_YTD'));
+    assert.deepEqual(await ingest(store, 'replay', [], at('2026-11-20T16:30:00+08:00')), { documents: 0, drafts: 1 });
+    const current = (await store.currentNotes('replay')).find(({ series, period }) => series === 'macro' && period === month)!;
+    assert.equal(current.facts.series, 'macro');
+    assert.deepEqual(current.facts.missing, []);
+    const value = (id: MacroId) => current.facts.series === 'macro'
+      ? current.facts.readings.find(({ indicator }) => indicator === id)?.value : undefined;
+    assert.deepEqual(['PMI_MANUFACTURING', 'PMI_ACTIVITY', 'RETAIL_YOY', 'TSF_YOY', 'BUDGET_GAP',
+      'LPR_1Y', 'CGB_SLOPE', 'REAL_LPR', 'MLF_AMOUNT', 'REPO_7D'].map((id) => value(id as MacroId)),
+    ['49.3', '49.7', '0.4', '7.2', '-3.9', '3', '47.86', '2.3', '7000', '1.4']);
+    assert.equal(value('MLF_RATE'), undefined);
+    const original = (await store.note(current.id)).current;
+    assert.equal(original.facts.series, 'macro');
+    await store.review(current.id, original.id, original.revision);
+    await archiveMacro(store, 'replay', releases);
+    assert.deepEqual(await ingest(store, 'replay', [], at('2026-11-20T16:30:00+08:00')), { documents: 0, drafts: 0 });
+    const fiscal = releases.find(({ kind }) => kind === 'fiscal')!;
+    await archiveMacro(store, 'replay', [{ ...fiscal, publishedAt: '2026-11-21T10:00:00+08:00',
+      values: fiscal.values.map((item) => item.indicator === 'BUDGET_SPENDING_YTD'
+        ? { ...item, value: '1.1', excerpt: item.excerpt.replace(/增长1(?:\.0)?%/, '增长1.1%') } : item) }]);
+    await ingest(store, 'replay', [], at('2026-11-21'));
+    const updated = (await store.note(current.id)).current;
+    assert.equal(updated.number, 2);
+    assert.equal(updated.facts.series, 'macro');
+    assert.equal(updated.facts.readings.find(({ indicator }) => indicator === 'BUDGET_GAP')?.value, '-3.8');
+    const approved = (await store.note(current.id, original.id)).current;
+    assert.ok(approved.approvedAt);
+    assert.equal(approved.facts.series, 'macro');
+    assert.equal(approved.facts.readings.find(({ indicator }) => indicator === 'BUDGET_GAP')?.value, '-3.9');
+
+    const september = '2026-09';
+    await ingest(store, 'replay', [], { macro: { asOf: '2026-10-30', reviewMonths: [september] } });
+    assert.ok(!(await store.currentNotes('replay')).some(({ series, period }) => series === 'macro' && period === september));
+    await ingest(store, 'replay', [], { macro: { asOf: '2026-10-31', reviewMonths: [september] } });
+    const partial = (await store.currentNotes('replay')).find(({ series, period }) => series === 'macro' && period === september)?.facts;
+    assert.ok(partial?.series === 'macro' && partial.missing.includes('BUDGET_REVENUE_YTD'));
   } finally { await store.pool.end(); }
 });

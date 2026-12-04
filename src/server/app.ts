@@ -3,14 +3,17 @@ import { resolve } from 'node:path';
 import Fastify from 'fastify';
 import staticFiles from '@fastify/static';
 import { z, ZodError } from 'zod';
+import { endOfMonth, macroGroups, macroIndicators, macroSnapshot, monthDeadline, publicationTime, type MacroView } from '../macro.ts';
 import { paragraphsSchema } from './deepseek.ts';
 import { Exporter } from './exports.ts';
+import { macroMonths, readMacro } from './macro-store.ts';
 import { replayArticles } from './sources.ts';
 import { Store, WorkflowError } from './store.ts';
 import { Workflow } from './workflow.ts';
 
 const idSchema = z.coerce.number().int().positive();
 const versionSchema = z.object({ versionId: idSchema, revision: idSchema });
+const modeSchema = z.enum(['live', 'replay']).default('live');
 
 interface Options {
   databaseUrl: string;
@@ -43,9 +46,27 @@ export async function createApp(options: Options) {
   });
 
   app.get('/api/releases', async (request) => {
-    const { mode } = z.object({ mode: z.enum(['live', 'replay']).default('live') }).parse(request.query);
-    const [rows, checks] = await Promise.all([store.releases(mode), mode === 'live' ? store.checks() : []]);
-    return { rows, checks, checking: mode === 'live' && workflow.checking, replayMonths: months };
+    const { mode } = z.object({ mode: modeSchema }).parse(request.query);
+    const [rows, checks, catalog] = await Promise.all([
+      store.releases(mode), mode === 'live' ? store.checks() : [], macroMonths(store, mode),
+    ]);
+    return { rows, checks, checking: mode === 'live' && workflow.checking, replayMonths: months, macroMonths: catalog };
+  });
+
+  app.get('/api/macro', async (request): Promise<MacroView> => {
+    const { month, mode, asOf } = z.object({
+      month: z.string().regex(/^20\d{2}-(0[1-9]|1[0-2])$/), mode: modeSchema,
+      asOf: z.union([z.iso.date(), z.iso.datetime({ offset: true })]).optional(),
+    }).parse(request.query);
+    const cutoff = asOf ?? (mode === 'replay' ? monthDeadline(month) : new Date().toISOString());
+    const [readings, notes] = await Promise.all([readMacro(store, mode, endOfMonth(month)), store.currentNotes(mode)]);
+    const note = notes.find(({ series, period, facts }) => series === 'macro' && period === month
+      && facts.series === 'macro' && publicationTime(facts.asOf) <= publicationTime(cutoff));
+    const snapshot = macroSnapshot(month, cutoff, readings);
+    const groups = macroGroups.map((group) => ({
+      group, readings: snapshot.readings.filter(({ indicator }) => macroIndicators[indicator][1] === group),
+    }));
+    return { month, asOf: cutoff, missing: snapshot.missing, groups, noteId: note?.id ?? null, approved: Boolean(note?.approved_at) };
   });
 
   app.post('/api/checks', async () => workflow.check(true));

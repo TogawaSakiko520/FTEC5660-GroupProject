@@ -1,6 +1,6 @@
 import Decimal from 'decimal.js';
 import { z } from 'zod';
-import { paragraphLimit, type FigureCheck, type NoteFacts, type Paragraph } from '../domain.ts';
+import { paragraphLimit, type FigureCheck, type Paragraph, type ReportFacts } from '../domain.ts';
 
 const referenceSchema = z.object({
   draftValue: z.string().trim().min(1).max(80),
@@ -20,7 +20,7 @@ function quantities(text: string) {
 
 export function checkReportedFigures(
   paragraphs: (Paragraph & { reportedFigures?: unknown })[],
-  facts: NoteFacts,
+  facts: Pick<ReportFacts, 'month' | 'evidence'>,
 ) {
   const figureChecks: FigureCheck[] = [];
   const corrected = paragraphs.map(({ text, evidenceIds, reportedFigures }, paragraph) => {

@@ -1,0 +1,68 @@
+[
+  {
+    "kind": "pmi",
+    "url": "https://www.stats.gov.cn/sj/zxfb/202610/t20261031_1965718.html",
+    "file": "2026-10-macro-pmi.html.gz"
+  },
+  {
+    "kind": "retail",
+    "url": "https://www.stats.gov.cn/sj/zxfbhjd/202611/t20261116_1965839.html",
+    "file": "2026-10-macro-retail.html.gz"
+  },
+  {
+    "kind": "activity",
+    "url": "https://www.stats.gov.cn/sj/zxfbhjd/202611/t20261116_1965844.html",
+    "file": "2026-10-macro-activity.html.gz"
+  },
+  {
+    "kind": "fiscal",
+    "url": "https://gks.mof.gov.cn/tongjishuju/202611/t20261119_4004986.htm",
+    "file": "2026-10-macro-fiscal.html.gz"
+  },
+  {
+    "kind": "reserves",
+    "url": "https://www.safe.gov.cn/safe/2026/0206/27116.html",
+    "file": "2026-10-macro-reserves.html.gz",
+    "date": "2026-11-07"
+  },
+  {
+    "kind": "reserves-context",
+    "url": "https://www.safe.gov.cn/safe/2026/1106/28067.html",
+    "file": "2026-10-macro-reserves-context.html.gz"
+  },
+  {
+    "kind": "cfets-index",
+    "url": "https://www.chinamoney.com.cn/english/bmkidxrud/20261102/3443302.html",
+    "file": "2026-10-macro-cfets-index.html.gz"
+  },
+  {
+    "kind": "cfets-index",
+    "url": "https://www.chinamoney.com.cn/english/bmkidxrud/20261008/3425613.html",
+    "file": "2026-09-macro-cfets-index.html.gz"
+  },
+  {
+    "kind": "parity",
+    "url": "https://www.chinamoney.com.cn/ags/ms/cm-u-bk-ccpr/CcprHisNew?startDate=2026-10-24&endDate=2026-10-31&currency=USD%2FCNY&pageNum=1&pageSize=30",
+    "file": "2026-10-macro-parity.json.gz"
+  },
+  {
+    "kind": "lpr",
+    "url": "https://www.chinamoney.com.cn/ags/ms/cm-u-bk-currency/LprHis?lang=CN&strStartDate=2026-10-01&strEndDate=2026-12-04",
+    "file": "2026-10-macro-lpr.json.gz"
+  },
+  {
+    "kind": "cgb",
+    "url": "https://yield.chinabond.com.cn/cbweb-cbrc-web/cbrc/queryGjqxInfo?workTime=2026-10-30&locale=en_US",
+    "file": "2026-10-macro-cgb.html.gz"
+  },
+  {
+    "kind": "omo",
+    "url": "https://www.pbc.gov.cn/zhengcehuobisi/125207/125213/125431/125475/2026103008462393538/index.html",
+    "file": "2026-10-macro-omo.html.gz"
+  },
+  {
+    "kind": "mlf",
+    "url": "https://www.pbc.gov.cn/zhengcehuobisi/125207/125213/125437/125446/125873/2026102317142393853/index.html",
+    "file": "2026-10-macro-mlf.html.gz"
+  }
+]

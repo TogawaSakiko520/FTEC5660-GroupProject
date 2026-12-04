@@ -2,16 +2,19 @@ import { isDeepStrictEqual } from 'node:util';
 import { Pool, type PoolClient } from 'pg';
 import {
   type CheckResult, type DocumentKind, type Interpretation, type Mode, type NoteDetail,
-  type NoteFacts, type NoteVersion, type Paragraph, type ReleaseRow, type Series, type SourceDocument,
+  type NoteVersion, type Paragraph, type ReleaseRow, type ReportFacts, type ReportSeries, type SourceDocument,
 } from '../domain.ts';
 import { supportedReferences } from './deepseek.ts';
+import { type MacroReading } from '../macro.ts';
+import { parseMacroArticle } from './macro-sources.ts';
+import { recordFinancing } from './macro-store.ts';
 
 export class WorkflowError extends Error {
   constructor(public status: number, message: string) { super(message); }
 }
 
 export interface PreparedNote {
-  facts: NoteFacts;
+  facts: ReportFacts;
   interpretation: Interpretation;
 }
 
@@ -21,14 +24,14 @@ interface VersionRow {
   revision: number;
   created_at: Date;
   approved_at: Date | null;
-  facts: NoteFacts;
+  facts: ReportFacts;
   interpretation: Interpretation;
 }
 
 interface NoteRow {
   id: number;
   mode: Mode;
-  series: Series;
+  series: ReportSeries;
   period: string;
 }
 
@@ -45,10 +48,14 @@ export function sameRelease(left: SourceDocument, right: SourceDocument) {
   return left.url === right.url && left.title === right.title && left.publishedAt === right.publishedAt
     && isDeepStrictEqual(left.observations, right.observations)
     && isDeepStrictEqual(left.background ?? null, right.background ?? null)
-    && isDeepStrictEqual(left.commentary ?? null, right.commentary ?? null);
+    && isDeepStrictEqual(left.commentary ?? null, right.commentary ?? null)
+    && (left.kind !== 'money' || isDeepStrictEqual(
+      parseMacroArticle('tsf', left.url, left.html, left.publishedAt).values,
+      parseMacroArticle('tsf', right.url, right.html, right.publishedAt).values,
+    ));
 }
 
-export function sameResearchInputs(left: NoteFacts, right: NoteFacts) {
+export function sameResearchInputs(left: ReportFacts, right: ReportFacts) {
   return isDeepStrictEqual(
     { ...left, evidence: left.evidence.filter((item) => !item.fromTool) },
     { ...right, evidence: right.evidence.filter((item) => !item.fromTool) },
@@ -77,30 +84,31 @@ export class Store {
   async documents(mode: Mode): Promise<SourceDocument[]> {
     const { rows } = await this.pool.query<{
       kind: DocumentKind; period: string; url: string; published_at: string; fetched_at: Date;
-      title: string; background: SourceDocument['background']; commentary: SourceDocument['commentary'];
+      title: string; html: string; background: SourceDocument['background']; commentary: SourceDocument['commentary'];
       observations: SourceDocument['observations'];
     }>(`
       SELECT r.kind, r.period, r.url, r.published_at, r.fetched_at, r.title, r.background, r.commentary,
+        CASE WHEN r.kind='money' THEN r.html ELSE '' END AS html,
         COALESCE((SELECT jsonb_agg(jsonb_build_object(
           'indicator', o.indicator, 'month', o.period, 'value', o.value::text, 'unit', o.unit,
           'frequency', o.frequency, 'definition', o.definition, 'locator', o.locator, 'excerpt', o.excerpt
         ) ORDER BY o.indicator) FROM observations o WHERE o.release_id = r.id), '[]') AS observations
       FROM (
         SELECT DISTINCT ON (kind, period) *
-        FROM releases WHERE mode = $1 ORDER BY kind, period, id DESC
+        FROM releases WHERE mode = $1 AND kind IN ('cpi', 'ppi', 'price-context', 'money') ORDER BY kind, period, id DESC
       ) r
     `, [mode]);
     return rows.map((row) => ({
       kind: row.kind, publisher: row.kind === 'money' ? 'PBOC' : 'NBS',
       month: row.period, url: row.url, title: row.title, publishedAt: row.published_at,
-      fetchedAt: row.fetched_at.toISOString(), html: '', observations: row.observations,
+      fetchedAt: row.fetched_at.toISOString(), html: row.html, observations: row.observations,
       background: row.background ?? undefined,
       commentary: row.commentary ?? undefined,
     }));
   }
 
   async currentNotes(mode: Mode) {
-    const { rows } = await this.pool.query<NoteRow & { number: number; version_id: number; approved_at: Date | null; facts: NoteFacts }>(`
+    const { rows } = await this.pool.query<NoteRow & { number: number; version_id: number; approved_at: Date | null; facts: ReportFacts }>(`
       SELECT n.*, v.number, v.id AS version_id, v.approved_at, v.facts
       FROM notes n JOIN LATERAL (
         SELECT * FROM note_versions WHERE note_id = n.id ORDER BY number DESC LIMIT 1
@@ -110,20 +118,23 @@ export class Store {
     return rows;
   }
 
-  async storeBatch(mode: Mode, changed: SourceDocument[], notes: PreparedNote[]) {
+  async storeBatch(mode: Mode, changed: SourceDocument[], notes: PreparedNote[],
+    financing: ReadonlyMap<string, MacroReading[]> = new Map()) {
     await this.transaction(async (client) => {
       for (const doc of changed) {
         const { rows: [{ id }] } = await client.query<{ id: number }>(`
-          INSERT INTO releases (mode, kind, period, url, published_at, fetched_at, title, html, background, commentary)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) RETURNING id
+          INSERT INTO releases (mode, kind, period, url, published_at, fetched_at, title, html, background, commentary, publisher)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id
         `, [mode, doc.kind, doc.month, doc.url, doc.publishedAt, doc.fetchedAt, doc.title, doc.html,
-          doc.background ?? null, doc.commentary ? JSON.stringify(doc.commentary) : null]);
+          doc.background ?? null, doc.commentary ? JSON.stringify(doc.commentary) : null, doc.publisher]);
         for (const row of doc.observations) {
           await client.query(`
             INSERT INTO observations (release_id, indicator, period, value, unit, frequency, definition, locator, excerpt)
             VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
           `, [id, row.indicator, row.month, row.value, row.unit, row.frequency, row.definition, row.locator, row.excerpt]);
         }
+        const extra = financing.get(releaseKey(doc));
+        if (extra) await recordFinancing(client, id, extra);
       }
 
       for (const { facts, interpretation } of notes) {
@@ -152,7 +163,7 @@ export class Store {
       const note = notes.find((row) => row.series === series && row.period === doc.month);
       const data = groups.get(key) ?? {
         month: doc.month, series, available: [], noteId: note?.id ?? null, approved: Boolean(note?.approved_at),
-        gap: note?.facts.gap ?? null, publishedAt: null,
+        gap: note?.facts && note.facts.series !== 'macro' ? note.facts.gap : null, publishedAt: null,
       };
       if (doc.observations.length) {
         for (const value of doc.observations) {

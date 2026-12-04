@@ -1,10 +1,11 @@
 import Decimal from 'decimal.js';
+import type { MacroReading, MacroSnapshot } from './macro.ts';
 
 export type Mode = 'live' | 'replay';
 export type Series = 'prices' | 'money';
 export type Indicator = 'PPI' | 'CPI' | 'M1' | 'M2';
 export type DocumentKind = 'ppi' | 'cpi' | 'price-context' | 'money';
-export type Publisher = 'NBS' | 'PBOC';
+export type Publisher = 'NBS' | 'PBOC' | 'MOF' | 'SAFE' | 'CFETS' | 'CHINABOND' | 'TMA';
 
 export const paragraphLimit = 1399;
 export const researchSections = [
@@ -28,6 +29,11 @@ export const indicatorNames: Record<Indicator, string> = {
 export const publisherNames: Record<Publisher, string> = {
   NBS: 'National Bureau of Statistics of China',
   PBOC: 'People’s Bank of China',
+  MOF: 'Ministry of Finance',
+  SAFE: 'State Administration of Foreign Exchange',
+  CFETS: 'China Foreign Exchange Trade System',
+  CHINABOND: 'ChinaBond',
+  TMA: 'Treasury Markets Association',
 };
 
 export interface Candidate {
@@ -95,7 +101,17 @@ export interface NoteFacts {
   trend: TrendPoint[];
   evidence: Evidence[];
   signal?: MacroSignal;
+  asOf?: string;
+  macroReadings?: MacroReading[];
 }
+
+export interface MonthlyReviewFacts extends MacroSnapshot {
+  series: 'macro';
+  evidence: Evidence[];
+}
+
+export type ReportFacts = NoteFacts | MonthlyReviewFacts;
+export type ReportSeries = ReportFacts['series'];
 
 export interface MacroSignal {
   code: 'SIGN_REVERSAL' | 'SIGNIFICANT_ANOMALY' | 'SUSTAINED_TREND' | 'EXTREME_DIVERGENCE'
@@ -127,6 +143,7 @@ export interface Interpretation {
   figureChecks?: FigureCheck[];
   activity?: ToolActivity[];
   fallbackReason?: string;
+  generationMs?: number;
 }
 
 export interface FigureCheck {
@@ -154,14 +171,14 @@ export interface NoteVersion {
   revision: number;
   createdAt: string;
   approvedAt: string | null;
-  facts: NoteFacts;
+  facts: ReportFacts;
   interpretation: Interpretation;
 }
 
 export interface NoteDetail {
   id: number;
   mode: Mode;
-  series: Series;
+  series: ReportSeries;
   month: string;
   current: NoteVersion;
   history: Pick<NoteVersion, 'id' | 'number' | 'createdAt' | 'approvedAt'>[];
@@ -249,7 +266,7 @@ export function evaluateMacroSignal(
   if (delta?.abs().gte('0.5')) {
     const magnitude = spread === 'unchanged' ? 'held steady' : `was ${spread}`;
     return result('SIGNIFICANT_ANOMALY', 'HIGH',
-      `The signed ${label} moved ${formatSigned(delta.toString())} pp from the previous month, reaching the 0.5 pp threshold. The absolute gap ${magnitude}.`);
+      `The signed ${label} moved ${formatSigned(delta.toString())} pp from the previous month. The absolute size of this monthly change met the 0.5 pp threshold. The absolute gap ${magnitude}.`);
   }
 
   const window = trend.slice(-4);

@@ -7,7 +7,7 @@ import { strFromU8, unzipSync } from 'fflate';
 import { createApp } from '../src/server/app.ts';
 import { cleanTestDatabase } from './test-database.ts';
 
-test('downloads both research packages as soon as their official inputs are ready', { timeout: 70_000 }, async (context) => {
+test('downloads October flashes and the monthly review as soon as their inputs are ready', { timeout: 90_000 }, async (context) => {
   const app = await createApp({ databaseUrl: await cleanTestDatabase(), scheduled: false });
   context.after(() => app.close());
   const origin = await app.listen({ host: '127.0.0.1', port: 0 });
@@ -54,6 +54,10 @@ test('downloads both research packages as soon as their official inputs are read
       assert.equal(data.facts.signal.code, 'SIGNIFICANT_ANOMALY');
       assert.equal(data.interpretation.paragraphs[2].text, outlook);
       assert.ok(data.facts.evidence.some((item: { url: string; excerpt: string }) => item.url.includes(originDomain) && item.excerpt));
+      if (label === 'China Price Flash') {
+        assert.equal(data.facts.macroReadings.find(({ indicator }: { indicator: string }) => indicator === 'PMI_ORDERS').value, '49.4');
+        assert.ok(!data.facts.evidence.some(({ id }: { id: string }) => /TSF|BUDGET|RETAIL/.test(id)));
+      }
 
       const printable = await browser.newPage();
       try {
@@ -83,6 +87,39 @@ test('downloads both research packages as soon as their official inputs are read
       await page.getByRole('button', { name: 'Release monitor', exact: true }).last().click();
       await row.getByText(label === 'China Price Flash' ? 'Approved' : 'Research ready', { exact: true }).waitFor();
     }
+
+    await page.getByRole('button', { name: 'Open monthly review' }).click();
+    await page.getByRole('heading', { name: 'China Macro Monthly Review' }).waitFor();
+    const budgetRow = page.getByRole('row', { name: /Budget expenditure minus revenue growth/ });
+    assert.match(await budgetRow.innerText(), /−3.9 pp[\s\S]*2026-01 – 2026-10/);
+    await budgetRow.getByRole('button', { name: 'MOF' }).first().click();
+    const fiscalLink = await page.getByRole('link', { name: 'Open official release' }).getAttribute('href');
+    assert.ok(fiscalLink?.includes('gks.mof.gov.cn'));
+    if (capture) await page.screenshot({ path: join(capture, 'monthly-review.png'), fullPage: true });
+    const outlook = await page.getByRole('heading', { name: 'Outlook & Investment Implications' }).locator('..').locator('p').innerText();
+    const monthlyZip = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download Markdown' }).click();
+    const archive = unzipSync(new Uint8Array(await readFile((await (await monthlyZip).path())!)));
+    const monthlyText = strFromU8(archive[Object.keys(archive).find((name) => name.endsWith('.md'))!]);
+    const saved = JSON.parse(strFromU8(archive['research-data.json']));
+    assert.match(monthlyText, /China Macro Monthly Review[\s\S]*−3.9 pp/);
+    assert.ok(monthlyText.includes(outlook) && monthlyText.includes(fiscalLink!));
+    assert.equal(saved.approvedAt, null);
+    assert.equal(saved.facts.readings.find(({ indicator }: { indicator: string }) => indicator === 'TSF_YOY').value, '7.2');
+    const printable = await browser.newPage();
+    try {
+      await printable.goto(new URL('/print/' + saved.noteId + '/' + saved.id, origin).href);
+      await printable.locator('[data-print-ready="true"]').waitFor();
+      await printable.getByText(outlook, { exact: false }).waitFor();
+      assert.match(await printable.getByRole('row', { name: /Budget expenditure minus revenue growth/ }).innerText(), /−3.9 pp/);
+    } finally { await printable.close(); }
+    const monthlyPdf = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download PDF' }).click();
+    const pdf = await monthlyPdf;
+    const bytes = await readFile((await pdf.path())!);
+    assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
+    assert.ok(bytes.includes(Buffer.from(fiscalLink!)));
+    if (capture) await pdf.saveAs(join(capture, pdf.suggestedFilename()));
   } finally {
     await browser.close();
   }

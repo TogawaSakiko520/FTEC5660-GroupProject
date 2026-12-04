@@ -5,6 +5,8 @@ import {
   researchSections, researchVersionLabel, seriesDefinitions, signalLabels,
   type NoteDetail, type NoteFacts,
 } from '../domain.ts';
+import { macroIndicators, macroTitle } from '../macro.ts';
+import { MacroReadings } from './macro.tsx';
 
 export function SpreadChart({ facts, onReady }: { facts: NoteFacts; onReady?: () => void }) {
   const canvas = useRef<HTMLCanvasElement>(null);
@@ -96,30 +98,41 @@ export function PrintableReport({ note }: { note: NoteDetail }) {
   function markReady() {
     ready.current?.setAttribute('data-print-ready', 'true');
   }
-  return <div className="print-report" ref={ready}>
+  return <div className="print-report" ref={ready} data-print-ready={facts.series === 'macro' ? 'true' : undefined}>
     <div className="print-kicker">CHINA MACRO FLASH NOTES</div>
-    <h1>{seriesDefinitions[note.series].title}</h1>
+    <h1>{facts.series === 'macro' ? macroTitle : seriesDefinitions[facts.series].title}</h1>
     <p className="print-date">{monthLabel(note.month)} · {researchVersionLabel(note.current)}{note.mode === 'replay' ? ' · Historical replay' : ''}</p>
     <p className="print-approval">{displayPublished(approvedAt ?? createdAt)} · {methodLabel(interpretation.method)}</p>
-    <h2>Key readings</h2>
-    <KeyReadings facts={facts} print />
-    {facts.signal && <p className="print-signal"><strong>Rule signal</strong> · {signalLabels[facts.signal.code]}</p>}
-    <h2>Six-month spread</h2>
-    <SpreadChart facts={facts} onReady={markReady} />
-    <TrendSources facts={facts} />
+    {facts.asOf && <p className="print-approval">{facts.series === 'macro' ? 'Evidence' : 'Context'} available through {displayPublished(facts.asOf)}</p>}
+    {facts.series !== 'macro' && <>
+      <h2>Key readings</h2>
+      <KeyReadings facts={facts} print />
+      {facts.signal && <p className="print-signal"><strong>Rule signal</strong> · {signalLabels[facts.signal.code]}</p>}
+      <h2>Six-month spread</h2>
+      <SpreadChart facts={facts} onReady={markReady} />
+      <TrendSources facts={facts} />
+    </>}
     <h2>Interpretation</h2>
     {interpretation.paragraphs.map((paragraph, index) => (
       <section key={index} className="print-section">
         {interpretation.format === 'research' && <h3>{researchSections[index]}</h3>}
-        <p>{interpretation.format === 'research' && index === 0 && analysisLead(facts) + ' '}
+        <p>{facts.series !== 'macro' && interpretation.format === 'research' && index === 0 && analysisLead(facts) + ' '}
           {paragraph.text} <span className="print-references">[{paragraph.evidenceIds.join(', ')}]</span></p>
       </section>
     ))}
+    {facts.series === 'macro' ? <>
+      <h2>Monthly indicators</h2>
+      <MacroReadings readings={facts.readings} />
+      {!!facts.missing.length && <p className="print-approval">Missing readings: {facts.missing.map((id) => macroIndicators[id][0]).join(', ')}.</p>}
+    </> : !!facts.macroReadings?.length && <>
+      <h2>Supporting macro indicators</h2><MacroReadings readings={facts.macroReadings} />
+    </>}
     <h2>Sources</h2>
     <ul className="print-sources">
       {facts.evidence.map((source) => <li key={source.id}>
         <strong>{source.id}</strong> — <a href={source.url}>{publisherNames[source.publisher]}</a>
         <span> · {displayPublished(source.publishedAt)} · {source.locator}</span>
+        <p className="print-excerpt" dir="auto">{source.excerpt}</p>
       </li>)}
     </ul>
     {!!unresolved.length && <section>
