@@ -1,12 +1,11 @@
 import { load } from 'cheerio';
 import { z } from 'zod';
-import { chinaDate, publicationTime, type MacroValue } from '../macro.ts';
+import type { MacroValue } from '../macro.ts';
 import { reading, macroPublisher, type MacroKind, type MacroRelease } from './macro-sources.ts';
-import { officialUrl } from './sources.ts';
 
 const dayString = z.iso.date();
 
-export type MarketKind = 'parity' | 'lpr' | 'dr007' | 'cgb' | 'spot' | 'offshore';
+export type MarketKind = 'parity' | 'lpr' | 'dr007' | 'cgb' | 'spot';
 
 export function parseMarket(kind: MarketKind, url: string, raw: string): MacroRelease[] {
   const publisher = macroPublisher(kind);
@@ -56,32 +55,16 @@ export function parseMarket(kind: MarketKind, url: string, raw: string): MacroRe
         'Onshore spot close, 16:30 China time', item.lastDate + ' USD/CNY close: ' + item.closeSpotPrice),
     ])];
   }
-  if (kind === 'dr007') {
-    const { data: meta, records } = z.object({
-      data: z.object({ showDateCN: z.string().regex(/^\d{4}-\d\d-\d\d \d\d:\d\d$/) }),
-      records: z.array(z.object({ productCode: z.string(), weightedRate: z.string() })),
-    }).parse(data);
-    const [date, time] = meta.showDateCN.split(' ');
-    if (time < '17:00') return [];
-    const item = records.find(({ productCode }) => productCode === 'DR007');
-    if (!item) throw new Error('The DR007 weighted average is unavailable.');
-    return [daily('DR007 weighted repo rate', date, time, [
-      reading('DR007', number.parse(item.weightedRate), date, date, 'DR007 full-day weighted average',
-        meta.showDateCN + ' DR007 weighted rate: ' + item.weightedRate + '%'),
-    ])];
-  }
-
-  const records = z.array(z.object({
-    observedAt: z.iso.datetime({ offset: true }), publishedAt: z.iso.datetime({ offset: true }), value: number,
-    sourceUrl: z.string(), excerpt: z.string().min(1),
-  })).parse(data);
-  return records.map((item) => {
-    if (!officialUrl(item.sourceUrl, 'TMA') || publicationTime(item.publishedAt) < publicationTime(item.observedAt)) {
-      throw new Error('An offshore quote requires a TMA source and a valid publication time.');
-    }
-    const date = chinaDate(new Date(item.observedAt));
-    return { ...release('USD/CNH offshore benchmark', item.publishedAt, [
-      reading('USD_CNH', item.value, date, date, 'Offshore USD/CNH benchmark', item.excerpt, item.observedAt),
-    ]), url: item.sourceUrl };
-  });
+  const { data: meta, records } = z.object({
+    data: z.object({ showDateCN: z.string().regex(/^\d{4}-\d\d-\d\d \d\d:\d\d$/) }),
+    records: z.array(z.object({ productCode: z.string(), weightedRate: z.string() })),
+  }).parse(data);
+  const [date, time] = meta.showDateCN.split(' ');
+  if (time < '17:00') return [];
+  const item = records.find(({ productCode }) => productCode === 'DR007');
+  if (!item) throw new Error('The DR007 weighted average is unavailable.');
+  return [daily('DR007 weighted repo rate', date, time, [
+    reading('DR007', number.parse(item.weightedRate), date, date, 'DR007 full-day weighted average',
+      meta.showDateCN + ' DR007 weighted rate: ' + item.weightedRate + '%'),
+  ])];
 }

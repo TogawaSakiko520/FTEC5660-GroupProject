@@ -1,6 +1,6 @@
 import { isDeepStrictEqual } from 'node:util';
 import type { Candidate, CheckResult, CollectionItem, DocumentKind, Indicator, Publisher, SourceDocument, ToolActivity } from '../domain.ts';
-import { discoverSource, extractDocument, fetchOfficial, OfficialFetchError, officialUrl, type Discovery } from './sources.ts';
+import { discoverSource, extractDocument, fetchOfficial, OfficialFetchError, officialUrl, type Discovery, type OfficialCheck } from './sources.ts';
 import { releaseKey } from './store.ts';
 
 export interface CrawlResult {
@@ -16,6 +16,7 @@ interface CollectionOptions {
   known: SourceDocument[];
   progress: (items: CollectionItem[]) => void;
   archive: (documents: SourceDocument[]) => Promise<void>;
+  requests?: OfficialCheck;
 }
 
 type Attempt = { candidate: Candidate } & (
@@ -31,11 +32,14 @@ function errorMessage(error: unknown) {
 }
 
 export class OfficialCrawler {
-  constructor(private discover: Discover = discoverSource, private read: ReadRelease = fetchOfficial) {}
+  constructor(private discover?: Discover, private read?: ReadRelease) {}
 
-  private async readCandidate(candidate: Candidate, publisher: Publisher): Promise<Attempt> {
+  private async readCandidate(candidate: Candidate, publisher: Publisher, requests?: OfficialCheck, retry = false): Promise<Attempt> {
     let html: string;
-    try { html = await this.read(candidate.url, publisher); }
+    try {
+      html = this.read ? await this.read(candidate.url, publisher)
+        : await (requests?.read(candidate.url, publisher, undefined, false, 'GET', retry) ?? fetchOfficial(candidate.url, publisher));
+    }
     catch (error) {
       return { candidate, state: 'fetch-error', stage: 'fetch', reason: errorMessage(error),
         temporary: error instanceof OfficialFetchError && error.temporary };
@@ -58,7 +62,8 @@ export class OfficialCrawler {
     const known = options.known.filter((doc) => doc.publisher === publisher);
     const items = new Map<string, CollectionItem>();
     const key = (month: string, indicator: Indicator) => month + ':' + indicator;
-    const knownReadings = new Map(known.flatMap((doc) => doc.observations.map(({ month, indicator }) => [key(month, indicator), doc.url])));
+    const knownReadings = new Map(known.flatMap((doc) => doc.observations.map(({ month, indicator, value }) =>
+      [key(month, indicator), { url: doc.url, value, verifiedAt: doc.fetchedAt }] as const)));
     const kinds: DocumentKind[] = publisher === 'PBOC' ? ['money'] : ['cpi', 'ppi'];
     const monitored = new Set(options.months);
     const results = () => [...items.values()].sort((a, b) => b.month.localeCompare(a.month) || a.indicator.localeCompare(b.indicator));
@@ -67,26 +72,32 @@ export class OfficialCrawler {
       if (!month || !monitored.has(month)) return;
       for (const indicator of indicatorsByKind[kind]) items.set(key(month, indicator), { indicator, month, state, stage, reason, url });
     };
+    const verified = (doc: SourceDocument, reason?: string) => {
+      for (const { indicator, month, value } of doc.observations) {
+        if (monitored.has(month)) items.set(key(month, indicator), {
+          indicator, month, value, state: 'verified', stage: 'stored', url: doc.url, reason,
+        });
+      }
+    };
     for (const month of monitored) for (const kind of kinds) set(kind, month, 'checking', 'list');
     options.progress(results());
 
     let discovery: Discovery;
-    try { discovery = await this.discover(publisher); }
+    try { discovery = await (this.discover?.(publisher) ?? discoverSource(publisher, options.requests?.read ?? fetchOfficial, options.months)); }
     catch (error) { discovery = { candidates: [], errors: [errorMessage(error)], listsChecked: 0 }; }
     const errors = [...discovery.errors];
     const candidates = [...new Map(discovery.candidates.map((candidate) => [candidate.url, {
       ...candidate, referenceMonth: candidate.referenceMonth ?? known.find((doc) => doc.url === candidate.url)?.month,
-    }])).values()];
-    const latest = candidates.map(({ referenceMonth }) => referenceMonth).filter(Boolean).sort().at(-1);
-    if (latest) monitored.add(latest);
+    }])).values()].filter(({ referenceMonth }) => !referenceMonth || monitored.has(referenceMonth));
     for (const candidate of candidates) set(candidate.kind, candidate.referenceMonth, 'checking', 'fetch', undefined, candidate.url);
     options.progress(results());
 
-    const attempts = await Promise.all(candidates.map((candidate) => this.readCandidate(candidate, publisher)));
+    const attempts = await Promise.all(candidates.map((candidate) => this.readCandidate(candidate, publisher, options.requests)));
     const groups = new Map<string, SourceDocument[]>();
     for (const attempt of attempts) {
       if (!('document' in attempt)) continue;
       const doc = attempt.document;
+      if (!monitored.has(doc.month)) continue;
       const group = groups.get(releaseKey(doc)) ?? [];
       group.push(doc);
       groups.set(releaseKey(doc), group);
@@ -108,7 +119,7 @@ export class OfficialCrawler {
 
     if (documents.length) await options.archive(documents);
     const currentKeys = new Set(documents.map(releaseKey));
-    for (const doc of documents) set(doc.kind, doc.month, 'verified', 'stored', undefined, doc.url);
+    for (const doc of documents) verified(doc);
 
     const retries = new Map<string, Candidate>();
     for (const attempt of attempts) {
@@ -121,7 +132,7 @@ export class OfficialCrawler {
         continue;
       }
       const missing = month && indicatorsByKind[candidate.kind].some((id) => !knownReadings.has(key(month, id)));
-      if (state === 'fetch-error' && attempt.temporary && missing && month && monitored.has(month)
+      if (state === 'fetch-error' && attempt.temporary && (missing || options.requests && !this.read) && month
         && officialUrl(candidate.url, publisher) && !retries.has(target)) {
         retries.set(target, candidate);
       } else {
@@ -136,11 +147,11 @@ export class OfficialCrawler {
     options.progress(results());
     await Promise.all([...retries.values()].map(async (candidate) => {
       const calledAt = new Date().toISOString();
-      const retry = await this.readCandidate(candidate, publisher);
+      const retry = await this.readCandidate(candidate, publisher, options.requests, true);
       if ('document' in retry) {
         await options.archive([retry.document]);
         documents.push(retry.document);
-        set(candidate.kind, candidate.referenceMonth, 'verified', 'stored', 'Verified after one retry.', candidate.url);
+        verified(retry.document, 'Verified after one retry.');
       } else {
         errors.push(candidate.url + ' — ' + retry.reason);
         set(candidate.kind, candidate.referenceMonth, retry.state, retry.stage, retry.reason, candidate.url);
@@ -155,11 +166,17 @@ export class OfficialCrawler {
       for (const indicator of indicatorsByKind[kind]) {
         const id = key(month, indicator);
         const item = items.get(id);
-        if (item && item.state !== 'checking') continue;
         const stored = knownReadings.get(id);
+        if (item && item.state !== 'checking') {
+          if (stored && (item.state === 'fetch-error' || item.state === 'needs-review')) {
+            items.set(id, { ...item, savedReading: stored });
+          }
+          continue;
+        }
         const uncertainMonth = attempts.some((attempt) => !('document' in attempt)
           && attempt.candidate.kind === kind && !attempt.candidate.referenceMonth);
-        items.set(id, stored ? { indicator, month, state: 'verified', stage: 'stored', url: stored,
+        items.set(id, stored ? { indicator, month, state: 'verified', stage: 'stored', value: stored.value, url: stored.url,
+          previouslySaved: true, savedReading: stored,
           reason: 'Reading saved by an earlier check.' } : discovery.errors.length || !discovery.listsChecked
           ? { indicator, month, state: 'fetch-error', stage: 'list', reason: 'Cannot confirm availability because an official list could not be checked.' }
           : uncertainMonth ? { indicator, month, state: 'needs-review', stage: 'validation',

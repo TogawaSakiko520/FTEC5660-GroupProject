@@ -41,34 +41,54 @@ export async function recordFinancing(client: PoolClient, releaseId: number, rea
 }
 
 export async function archiveMacro(store: Store, mode: Mode, releases: MacroRelease[]) {
-  if (!releases.some(({ values, context }) => values.length || context)) return;
-  await store.transaction(async (client) => {
+  if (!releases.some(({ values, context }) => values.length || context)) return 0;
+  return store.transaction(async (client) => {
+    let added = 0;
     for (const release of releases) {
       const period = release.context ? endOfMonth(release.context.month) : release.values.map((row) => row.periodEnd).sort().at(-1);
       if (!period) continue;
       const kind = 'macro:' + release.kind;
       const { rows: [previous] } = await client.query<{
-        id: number; published_at: string; url: string; commentary: Evidence | null;
+        id: number; published_at: string; url: string; html: string; available_at: Date; commentary: Evidence | null;
       }>(
-        'SELECT id, published_at, url, commentary FROM releases WHERE mode=$1 AND kind=$2 AND period=$3 ORDER BY id DESC LIMIT 1',
-        [mode, kind, period]);
+        `SELECT id, published_at, url, html, available_at, commentary FROM releases WHERE mode=$1 AND kind=$2 AND period=$3
+          ORDER BY (mode='replay' AND url=$4 AND published_at=$5) DESC, id DESC LIMIT 1`,
+        [mode, kind, period, release.url, release.publishedAt]);
       const { rows: old } = previous ? await client.query<MacroValue & { availableAt: string }>(`
         SELECT indicator, value::text, period_start AS "periodStart", period_end AS "periodEnd",
           locator, excerpt, detail, available_at AS "availableAt" FROM macro_readings WHERE release_id=$1
       `, [previous.id]) : { rows: [] };
-      if (previous?.url === release.url && previous.published_at === release.publishedAt
+      let provenAvailability: string | undefined;
+      if (previous && previous.url === release.url && previous.published_at === release.publishedAt
+        && (old.length < release.values.length || previous.available_at.getTime() > publicationTime(previous.published_at))) {
+        const { rows: [archive] } = await client.query<{ available_at: Date | null }>(`
+          SELECT min(available_at) AS available_at FROM releases
+          WHERE mode=$1 AND kind=$2 AND period=$3 AND url=$4 AND published_at=$5 AND html=$6
+        `, [mode, kind, period, release.url, release.publishedAt, release.html]);
+        provenAvailability = archive.available_at?.toISOString();
+        if (!provenAvailability && release.kind === 'activity' && old.length < release.values.length
+          && old.every((prior) => release.values.some((row) => sameReading(prior, row)))) {
+          const archived = parseMacroArticle('activity', previous.url, previous.html, previous.published_at).values;
+          if (release.values.every((row) => archived.some((prior) => sameReading(prior, row)))) {
+            provenAvailability = previous.available_at.toISOString();
+          }
+        }
+      }
+      const confirmedEarlier = previous && provenAvailability && publicationTime(provenAvailability) < previous.available_at.getTime();
+      if (previous?.url === release.url && previous.published_at === release.publishedAt && !confirmedEarlier
         && isDeepStrictEqual(previous.commentary, release.context ?? null)
         && old.length === release.values.length && release.values.every((row) => old.some((prior) => sameReading(prior, row)))) continue;
-      const revisedAt = mode === 'live' && previous && publicationTime(release.publishedAt) <= publicationTime(previous.published_at)
-        ? new Date(Math.max(Date.now(), publicationTime(release.publishedAt))).toISOString() : release.publishedAt;
+      const revisedAt = provenAvailability ?? (mode === 'live' && previous && publicationTime(release.publishedAt) <= publicationTime(previous.published_at)
+        ? new Date(Math.max(Date.now(), publicationTime(release.publishedAt))).toISOString() : release.publishedAt);
       const { rows: [{ id }] } = await client.query<{ id: number }>(`
         INSERT INTO releases (mode, kind, period, publisher, url, published_at, fetched_at, title, html, commentary, available_at)
         VALUES ($1,$2,$3,$4,$5,$6,now(),$7,$8,$9,release_time($10)) RETURNING id
       `, [mode, kind, period, release.publisher, release.url, release.publishedAt, release.title, release.html, release.context ?? null, revisedAt]);
+      added++;
       for (const row of release.values) {
         const prior = old.find((item) => item.indicator === row.indicator && item.periodEnd === row.periodEnd);
         const unchanged = prior && sameReading(prior, row);
-        const availableAt = unchanged ? prior.availableAt : revisedAt;
+        const availableAt = unchanged && publicationTime(prior.availableAt) <= publicationTime(revisedAt) ? prior.availableAt : revisedAt;
         const { unit, basis, cadence } = macroBasis(row.indicator);
         await client.query(`
           INSERT INTO macro_readings (release_id, indicator, period_start, period_end, value, unit, basis, cadence,
@@ -78,6 +98,7 @@ export async function archiveMacro(store: Store, mode: Mode, releases: MacroRele
           row.locator, row.excerpt, row.detail ?? null, availableAt]);
       }
     }
+    return added;
   });
 }
 

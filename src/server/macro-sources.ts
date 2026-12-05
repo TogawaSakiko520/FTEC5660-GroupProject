@@ -5,7 +5,7 @@ import { endOfMonth, type MacroId, type MacroValue } from '../macro.ts';
 import { publishedAt } from './sources.ts';
 
 export type MacroKind = 'pmi' | 'retail' | 'activity' | 'fiscal' | 'reserves' | 'reserves-context' | 'cfets-index' | 'tsf'
-  | 'parity' | 'lpr' | 'omo' | 'mlf' | 'dr007' | 'cgb' | 'spot' | 'offshore';
+  | 'parity' | 'lpr' | 'omo' | 'mlf' | 'dr007' | 'cgb' | 'spot';
 export interface MacroRelease {
   kind: MacroKind;
   publisher: Publisher;
@@ -42,10 +42,22 @@ export function reading(indicator: MacroId, value: string, periodStart: string, 
 
 const publisherFor: Record<MacroKind, Publisher> = {
   pmi: 'NBS', retail: 'NBS', activity: 'NBS', fiscal: 'MOF', reserves: 'SAFE', 'reserves-context': 'SAFE', 'cfets-index': 'CFETS', tsf: 'PBOC',
-  parity: 'CFETS', lpr: 'CFETS', omo: 'PBOC', mlf: 'PBOC', dr007: 'CFETS', cgb: 'CHINABOND', spot: 'CFETS', offshore: 'TMA',
+  parity: 'CFETS', lpr: 'CFETS', omo: 'PBOC', mlf: 'PBOC', dr007: 'CFETS', cgb: 'CHINABOND', spot: 'CFETS',
 };
 
 export function macroPublisher(kind: MacroKind) { return publisherFor[kind]; }
+
+export function macroReferenceMonth(title: string, date?: string) {
+  const text = compact(title);
+  const match = zhMonths.exec(text);
+  const months = /1[-–—至]2月|前两个月/.test(text) ? 2 : /前三季度/.test(text) ? 9 : /上半年/.test(text) ? 6
+    : /一季度/.test(text) ? 3 : /^(?:(?:20\d{2}年)?全年|20\d{2}年(?:国民经济|财政收支))/.test(text) ? 12 : Number(match?.[1]);
+  if (!months) return;
+  const dateYear = Number(date?.slice(0, 4));
+  const year = text.match(/20\d{2}(?=年)/)?.[0] ?? (dateYear
+    ? String(dateYear - Number(months > Number(date?.slice(5, 7)))) : undefined);
+  return year && (year + '-' + String(months).padStart(2, '0'));
+}
 
 export function parseMacroArticle(kind: MacroKind, url: string, html: string, dateHint?: string): MacroRelease {
   const $ = load(html);
@@ -58,15 +70,10 @@ export function parseMacroArticle(kind: MacroKind, url: string, html: string, da
   const release = { kind, publisher: publisherFor[kind], url, title, publishedAt: publishedAt(rawDate), html };
   const root = $('.trs_editor_view, #zoom, .article-a-content, #zoomContent').first();
   const paragraphs = (root.length ? root.find('p') : $('p')).toArray().map((node) => clean($(node).text()));
-  const matches = zhMonths.exec(compact(title));
   const combined = /1[-–—至]2月|前两个月/.test(title);
-  const special = combined ? 2 : /前三季度/.test(title) ? 9 : /上半年/.test(title) ? 6 : /一季度/.test(title) ? 3
-    : /^20\d{2}年财政收支|^(?:全年|20\d{2}年)国民经济/.test(title) ? 12 : undefined;
-  const monthNumber = special ?? Number(matches?.[1]);
-  const pubMonth = release.publishedAt.slice(0, 7);
-  const reportYear = /^20\d{2}/.exec(title)?.[0] ?? (monthNumber > Number(pubMonth.slice(-2))
-    ? String(Number(pubMonth.slice(0, 4)) - 1) : pubMonth.slice(0, 4));
-  const month = reportYear + '-' + String(monthNumber).padStart(2, '0');
+  const month = macroReferenceMonth(title, release.publishedAt) ?? '';
+  const monthNumber = Number(month.slice(5));
+  const reportYear = month.slice(0, 4);
   const values: MacroValue[] = [];
   let context: MacroRelease['context'];
   const append = (id: MacroId, value: string, locator: string, excerpt: string, cumulative = false, detail?: string) => {
@@ -109,7 +116,7 @@ export function parseMacroArticle(kind: MacroKind, url: string, html: string, da
     const investment = sentence(new RegExp('全国固定资产投资\\(不含农户\\)' + number + '亿元[,，]' + yoy));
     if (investment) append('INVESTMENT_YTD', growth(investment.parts, 1), 'Fixed asset investment', investment.excerpt, true);
     const tradePeriod = combined ? '(?:1[-–—至]2月份?|前两个月)' : String(monthNumber) + '月份?';
-    const tradePattern = new RegExp('(?:^|。)' + tradePeriod + '[,，]货物进出口总额');
+    const tradePattern = new RegExp('(?:^|。)' + tradePeriod + '[,，](?:货物)?进出口总额');
     const trade = paragraphs.flatMap((line) => {
       const sentences = line.split(/(?<=。)/u);
       const start = sentences.findIndex((part) => tradePattern.test(compact(part)));
@@ -146,6 +153,8 @@ export function parseMacroArticle(kind: MacroKind, url: string, html: string, da
         period + '-01', endOfMonth(period), 'Official reserve assets, USD column', heading + ' Foreign currency reserves: ' + value + ' 亿美元'));
     }
   } else if (kind === 'reserves-context') {
+    const amount = sentence(new RegExp('外汇储备规模为(' + number + ')亿美元'));
+    if (monthNumber && amount) append('FX_RESERVES', amount.parts[1], 'Official month-end reserve announcement', amount.excerpt);
     const explanation = paragraphs.find((line) => /汇率折算/.test(line) && /资产价格/.test(line));
     if (monthNumber && explanation) context = { id: 'FX_RESERVES_CONTEXT', month, publisher: release.publisher, url, title,
       publishedAt: release.publishedAt, kind: 'commentary', excerpt: explanation, locator: 'SAFE explanation of the monthly reserve change' };

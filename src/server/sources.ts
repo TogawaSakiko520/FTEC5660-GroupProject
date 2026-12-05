@@ -10,7 +10,7 @@ import {
 export const sourceLists = {
   NBS: 'https://www.stats.gov.cn/sj/zxfb/',
   PBOC: 'https://www.pbc.gov.cn/diaochatongjisi/116219/116225/index.html',
-  MOF: 'https://www.mof.gov.cn/zhengwuxinxi/redianzhuanti/quanguocaizhengshouzhiqingkuang/',
+  MOF: 'https://gks.mof.gov.cn/tongjishuju/',
   SAFE: 'https://www.safe.gov.cn/safe/whcb/index.html',
   CFETS: 'https://www.chinamoney.com.cn/english/bmkidxrud/',
   CHINABOND: 'https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/more',
@@ -206,6 +206,28 @@ export function fetchOfficial(url: string, publisher: Publisher, timeout = 12_00
   });
 }
 
+export class OfficialCheck {
+  private requests = new Map<string, { first: Promise<string>; retry?: Promise<string> }>();
+
+  constructor(private fetch: typeof fetchOfficial = fetchOfficial) {}
+
+  read = (url: string, publisher: Publisher, timeout = 12_000, keepQuery = false,
+    method: 'GET' | 'POST' = 'GET', retry = true): Promise<string> => {
+    const key = [publisher, method, officialUrl(url, publisher, undefined, keepQuery) ?? url].join(' ');
+    let request = this.requests.get(key);
+    if (!request) {
+      request = { first: this.fetch(url, publisher, timeout, keepQuery, method) };
+      this.requests.set(key, request);
+    }
+    const entry = request;
+    return entry.retry ?? entry.first.catch((error) => {
+      if (!retry || !(error instanceof OfficialFetchError) || !error.temporary) throw error;
+      entry.retry ??= this.fetch(url, publisher, Math.max(timeout, 15_000), keepQuery, method);
+      return entry.retry;
+    });
+  };
+}
+
 async function readOfficial(url: string, publisher: Publisher, timeout: number, keepQuery: boolean, method: 'GET' | 'POST') {
   let next = officialUrl(url, publisher, undefined, keepQuery);
   const signal = AbortSignal.timeout(timeout);
@@ -233,21 +255,83 @@ export interface Discovery {
   listsChecked: number;
 }
 
-export async function discoverSource(publisher: Publisher): Promise<Discovery> {
-  const list = sourceLists[publisher];
-  const lists = publisher === 'NBS'
-    ? [list, ...[1, 2, 3, 4].map((page) => new URL('index_' + page + '.html', list).href), priceInterpretations] : [list];
-  const results = await Promise.allSettled(lists.map(async (url) =>
-    discoverArticles(await fetchOfficial(url, publisher), url, publisher)));
-  const errors = results.flatMap((result, index) => result.status === 'rejected'
-    ? [lists[index] + ' — ' + (result.reason instanceof Error ? result.reason.message : 'List request failed.')] : []);
-  const listsChecked = results.length - errors.length;
-  const found = results.flatMap((result) => result.status === 'fulfilled' ? result.value : []);
-  const articles = [...new Map(found.map((item) => [item.url, item])).values()];
-  if (publisher === 'PBOC') return { candidates: articles.slice(0, 6), errors, listsChecked };
-  const prices = articles.filter((item) => item.kind !== 'price-context');
-  const contexts = articles.filter((item) => item.kind === 'price-context');
-  return { candidates: [...prices.slice(0, 12), ...contexts.slice(0, 3)], errors, listsChecked };
+export interface OfficialListLink { url: string; label: string; date?: string }
+
+function listTarget(element: ReturnType<ReturnType<typeof load>>) {
+  return element.attr('tagname') ?? element.attr('onclick')?.match(/['"]([^'"]+\.html?)['"]/i)?.[1] ?? element.attr('href');
+}
+
+function pageLink($: ReturnType<typeof load>, base: string, publisher: Publisher) {
+  for (const node of $('a').toArray()) {
+    const link = $(node);
+    if (!/^(下一页|下页|next\s*>*)$/i.test(clean(link.text()))) continue;
+    const target = listTarget(link);
+    const url = target && officialUrl(target, publisher, base, true);
+    if (url && url !== base && target !== '#') return url;
+  }
+  const numbered = $.html().match(/(?:^|[^\w])createPageHTML\(\s*(\d+)\s*,\s*(\d+)\s*,\s*['"]([\w-]+)['"]\s*,\s*['"](html?)['"]/m);
+  if (numbered && Number(numbered[2]) + 1 < Number(numbered[1])) {
+    return officialUrl(numbered[3] + '_' + (Number(numbered[2]) + 1) + '.' + numbered[4], publisher, base, true);
+  }
+}
+
+function officialListLinks($: ReturnType<typeof load>, base: string, publisher: Publisher): OfficialListLink[] {
+  return $('a').toArray().flatMap((node) => {
+    const link = $(node);
+    const target = listTarget(link);
+    const url = target && officialUrl(target, publisher, base, true);
+    const label = clean(link.attr('title') ?? link.text());
+    if (!url || url === base || !label) return [];
+    const surrounding = link.closest('li, tr, p, .san-article-list, .list-item').first().text();
+    const pathDate = new URL(url).pathname.match(/(?:\/t|\/)(20\d{2})(\d{2})(\d{2})\d{0,12}[_\/.]/);
+    const date = surrounding.match(/\b20\d{2}-\d{2}-\d{2}\b/)?.[0]
+      ?? (pathDate ? pathDate.slice(1, 4).join('-') : undefined);
+    return [{ url, label, date }];
+  });
+}
+
+export async function scanOfficialIndex(publisher: Publisher, start: string, from: string, read: typeof fetchOfficial,
+  select: (link: OfficialListLink) => boolean) {
+  const entries = new Map<string, OfficialListLink>();
+  const visited = new Set<string>();
+  let listsChecked = 0;
+  let url: string | null | undefined = start;
+  while (url && !visited.has(url) && visited.size < 80) {
+    visited.add(url);
+    let $: ReturnType<typeof load>;
+    try { $ = load(await read(url, publisher, undefined, true)); }
+    catch (error) {
+      return { links: [...entries.values()], listsChecked,
+        error: url + ' — ' + (error instanceof Error ? error.message : 'List request failed.') };
+    }
+    listsChecked++;
+    const items = [...new Map(officialListLinks($, url, publisher).map((item) => [item.url, item])).values()];
+    for (const item of items) if ((!item.date || item.date >= from) && select(item)) entries.set(item.url, item);
+    const dated = items.filter(({ date, url: target }) => date && (publisher !== 'NBS'
+      || /\/sj\/(?:zxfb|zxfbhjd|sjjd)\/20\d{4}\/t20\d{6}_\d+\.html$/.test(new URL(target).pathname)));
+    if (dated.length && dated.filter(({ date }) => date! < from).length > dated.length / 2) {
+      return { links: [...entries.values()], listsChecked };
+    }
+    url = pageLink($, url, publisher);
+  }
+  return { links: [...entries.values()], listsChecked,
+    ...(url ? { error: 'Historical list coverage is incomplete at ' + url + '.' } : {}) };
+}
+
+export async function discoverSource(publisher: Publisher, read: typeof fetchOfficial, months: readonly string[]): Promise<Discovery> {
+  const first = months[0] + '-01';
+  const lists = publisher === 'NBS' ? [sourceLists.NBS, priceInterpretations] : [sourceLists[publisher]];
+  const results = await Promise.all(lists.map((list) => scanOfficialIndex(publisher, list, first, read, ({ label }) => {
+    const period = matchText(label).match(monthPattern);
+    return Boolean(classify(label, publisher)) && (!period || months.includes(formatMonth(period[1], period[2])));
+  })));
+  const candidates = results.flatMap(({ links }) => links.map(({ label, url, date }) => {
+    const period = matchText(label).match(monthPattern);
+    return { kind: classify(label, publisher)!, url, dateHint: date,
+      ...(period ? { referenceMonth: formatMonth(period[1], period[2]) } : {}) };
+  }));
+  return { candidates, errors: results.flatMap(({ error }) => error ?? []),
+    listsChecked: results.reduce((count, result) => count + result.listsChecked, 0) };
 }
 
 export interface ReplayArticle extends Candidate {
