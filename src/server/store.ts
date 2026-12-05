@@ -1,10 +1,11 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Pool, type PoolClient } from 'pg';
 import {
+  formatSigned,
   type AnalysisState, type CheckResult, type DocumentKind, type Interpretation, type Mode, type NoteDetail,
   type NoteVersion, type Paragraph, type PublicationReason, type ReleaseRow, type ReportFacts, type ReportSeries, type SourceDocument,
 } from '../domain.ts';
-import { supportedReferences } from './deepseek.ts';
+import { deepSeekConfigured, supportedReferences } from './deepseek.ts';
 import { type MacroReading } from '../macro.ts';
 import { parseMacroArticle } from './macro-sources.ts';
 import { recordFinancing } from './macro-store.ts';
@@ -16,6 +17,7 @@ export class WorkflowError extends Error {
 export interface PreparedNote {
   facts: ReportFacts;
   interpretation: Interpretation;
+  publicationReason?: PublicationReason;
 }
 
 interface VersionRow {
@@ -28,6 +30,7 @@ interface VersionRow {
   interpretation: Interpretation;
   publication_reason?: PublicationReason;
   analysis_state?: AnalysisState;
+  analysis_version_id?: number;
 }
 
 interface NoteRow {
@@ -42,10 +45,16 @@ function toVersion(row: VersionRow): NoteVersion {
     id: row.id, number: row.number, revision: row.revision, createdAt: row.created_at.toISOString(),
     approvedAt: row.approved_at?.toISOString() ?? null, facts: row.facts, interpretation: row.interpretation,
     publicationReason: row.publication_reason ?? undefined, analysisState: row.analysis_state ?? undefined,
+    analysisVersionId: row.analysis_version_id ?? undefined,
   };
 }
 
 export const releaseKey = (value: Pick<SourceDocument, 'month' | 'kind'>) => value.kind + ':' + value.month;
+
+const eligibleReplayReading = 'm.release_id=r.id AND m.period_end BETWEEN $1 AND $2 AND release_time(m.available_at) <= release_time($3)';
+const eligibleReplaySource = `r.mode='live' AND r.available_at <= release_time($3)
+  AND (left(r.period,7) BETWEEN left($1,7) AND left($2,7)
+    OR EXISTS (SELECT 1 FROM macro_readings m WHERE ${eligibleReplayReading}))`;
 
 export function sameRelease(left: SourceDocument, right: SourceDocument) {
   return left.url === right.url && left.title === right.title && left.publishedAt === right.publishedAt
@@ -124,6 +133,65 @@ export class Store {
     return rows;
   }
 
+  async monthlyReportMonths(mode: Mode) {
+    const { rows } = await this.pool.query<{ period: string }>(`
+      SELECT period FROM notes n WHERE mode=$1 AND series='macro'
+        AND EXISTS (SELECT 1 FROM note_versions WHERE note_id=n.id) ORDER BY period DESC
+    `, [mode]);
+    return rows.map(({ period }) => period);
+  }
+
+  async replayArchiveMonths(before: string) {
+    const { rows } = await this.pool.query<{ period: string }>(`
+      SELECT o.period FROM observations o JOIN releases r ON r.id=o.release_id
+      WHERE r.mode='live' AND o.period < $1 AND o.indicator IN ('CPI','PPI','M1','M2')
+        AND r.available_at < ((o.period || '-01')::date + interval '2 months') AT TIME ZONE 'Asia/Shanghai'
+      GROUP BY o.period HAVING count(DISTINCT o.indicator)=4
+    `, [before]);
+    return rows.map(({ period }) => period);
+  }
+
+  async replayEvidencePending(first: string, through: string, cutoff: string) {
+    const { rows: [result] } = await this.pool.query<{ pending: boolean }>(`
+      SELECT EXISTS (SELECT 1 FROM releases r
+        LEFT JOIN releases copy ON copy.replay_origin_id=r.id
+        WHERE ${eligibleReplaySource} AND (copy.id IS NULL OR EXISTS (
+          SELECT 1 FROM macro_readings m WHERE ${eligibleReplayReading}
+            AND NOT EXISTS (SELECT 1 FROM macro_readings archived WHERE archived.release_id=copy.id
+              AND archived.indicator=m.indicator AND archived.period_end=m.period_end)
+        ))) AS pending
+    `, [first, through, cutoff]);
+    return result.pending;
+  }
+
+  async importReplayEvidence(first: string, through: string, cutoff: string) {
+    return this.transaction(async (client) => {
+      const parameters = [first, through, cutoff];
+      const added = await client.query(`
+        INSERT INTO releases (mode,kind,period,url,published_at,fetched_at,title,html,background,publisher,commentary,available_at,replay_origin_id)
+        SELECT 'replay',r.kind,r.period,r.url,r.published_at,r.fetched_at,r.title,r.html,r.background,r.publisher,r.commentary,r.available_at,r.id
+        FROM releases r WHERE ${eligibleReplaySource}
+        ORDER BY r.available_at,r.id ON CONFLICT (replay_origin_id) DO NOTHING
+      `, parameters);
+      await client.query(`
+        INSERT INTO observations (release_id,indicator,period,value,unit,frequency,definition,locator,excerpt)
+        SELECT copy.id,o.indicator,o.period,o.value,o.unit,o.frequency,o.definition,o.locator,o.excerpt
+        FROM releases r JOIN releases copy ON copy.replay_origin_id=r.id JOIN observations o ON o.release_id=r.id
+        WHERE ${eligibleReplaySource} AND o.period BETWEEN left($1,7) AND left($2,7)
+        ON CONFLICT DO NOTHING
+      `, parameters);
+      await client.query(`
+        INSERT INTO macro_readings
+          (release_id,indicator,period_start,period_end,value,unit,basis,cadence,locator,excerpt,detail,available_at)
+        SELECT copy.id,m.indicator,m.period_start,m.period_end,m.value,m.unit,m.basis,m.cadence,m.locator,m.excerpt,m.detail,m.available_at
+        FROM releases r JOIN releases copy ON copy.replay_origin_id=r.id JOIN macro_readings m ON m.release_id=r.id
+        WHERE r.mode='live' AND r.available_at <= release_time($3) AND ${eligibleReplayReading}
+        ON CONFLICT DO NOTHING
+      `, parameters);
+      return added.rowCount ?? 0;
+    });
+  }
+
   async storeBatch(mode: Mode, changed: SourceDocument[], notes: PreparedNote[],
     financing: ReadonlyMap<string, MacroReading[]> = new Map()) {
     await this.transaction(async (client) => {
@@ -144,7 +212,7 @@ export class Store {
         if (extra) await recordFinancing(client, id, extra);
       }
 
-      for (const { facts, interpretation } of notes) {
+      for (const { facts, interpretation, publicationReason } of notes) {
         await client.query('INSERT INTO notes (mode, series, period) VALUES ($1,$2,$3) ON CONFLICT DO NOTHING',
           [mode, facts.series, facts.month]);
         const { rows: [{ id }] } = await client.query<{ id: number }>(`
@@ -155,8 +223,8 @@ export class Store {
         `, [id]);
         if (current && sameResearchInputs(current.facts, facts)) continue;
         await client.query(`
-          INSERT INTO note_versions (note_id, number, facts, interpretation) VALUES ($1,$2,$3,$4)
-        `, [id, (current?.number ?? 0) + 1, facts, interpretation]);
+          INSERT INTO note_versions (note_id, number, facts, interpretation, publication_reason) VALUES ($1,$2,$3,$4,$5)
+        `, [id, (current?.number ?? 0) + 1, facts, interpretation, publicationReason ?? 'initial']);
       }
     });
   }
@@ -189,33 +257,53 @@ export class Store {
         INSERT INTO source_checks (publisher, checked_at, articles, errors, activity, collection) VALUES ($1,$2,$3,$4,$5,$6)
         ON CONFLICT (publisher) DO UPDATE SET checked_at = EXCLUDED.checked_at,
           articles = EXCLUDED.articles, errors = EXCLUDED.errors, collection = EXCLUDED.collection,
-          activity = CASE WHEN EXCLUDED.activity = '[]'::jsonb THEN source_checks.activity ELSE EXCLUDED.activity END
+          activity = EXCLUDED.activity
       `, [check.publisher, check.checkedAt, check.articles, JSON.stringify(check.errors), JSON.stringify(check.activity ?? []),
-        check.collection ?? null]);
+        check.collection ? { ...check.collection, range: check.range } : null]);
     }
   }
 
   async checks(): Promise<CheckResult[]> {
     const { rows } = await this.pool.query('SELECT * FROM source_checks ORDER BY publisher');
     return rows.map((row) => ({ publisher: row.publisher, checkedAt: row.checked_at.toISOString(),
-      articles: row.articles, errors: row.errors, activity: row.activity, collection: row.collection ?? undefined }));
+      articles: row.articles, errors: row.errors, activity: row.activity, collection: row.collection ?? undefined,
+      range: row.collection?.range }));
   }
 
   async note(id: number, versionId?: number): Promise<NoteDetail> {
     const { rows: [note] } = await this.pool.query<NoteRow>('SELECT * FROM notes WHERE id = $1', [id]);
     if (!note) throw new WorkflowError(404, 'Note not found.');
     const { rows } = await this.pool.query<VersionRow>(`
-      SELECT v.*, CASE WHEN j.state IN ('pending', 'unavailable') THEN j.state END AS analysis_state
+      SELECT v.*, j.analysis_version_id,
+        CASE WHEN j.state = 'pending' AND j.lease_until > now() THEN 'generating'
+             WHEN j.state = 'awaiting-configuration' AND $2 THEN 'queued'
+             WHEN j.state IN ('pending', 'awaiting-configuration', 'unavailable') THEN j.state END AS analysis_state
       FROM note_versions v LEFT JOIN analysis_jobs j ON v.id = j.data_version_id
       WHERE v.note_id = $1 ORDER BY v.number DESC
-    `, [id]);
+    `, [id, deepSeekConfigured()]);
     const versions = rows.map(toVersion);
     const current = versionId ? versions.find((version) => version.id === versionId) : versions[0];
     if (!current) throw new WorkflowError(404, 'Note version not found.');
     return {
       id: note.id, mode: note.mode, series: note.series, month: note.period, current,
-      history: versions.map(({ id: version, number, createdAt, approvedAt, publicationReason, interpretation }) =>
-        ({ id: version, number, createdAt, approvedAt, publicationReason, method: interpretation.method })),
+      history: versions.map(({ id: version, number, createdAt, approvedAt, publicationReason, interpretation, facts }, index) => {
+        const prior = versions[index + 1]?.facts;
+        let summary: string | undefined;
+        if (prior && facts.series !== 'macro' && prior.series === facts.series) {
+          if (publicationReason === 'coverage') {
+            const count = (points: typeof facts.trend) => points.filter(({ value }) => value !== null).length;
+            summary = 'Trend coverage: ' + count(prior.trend) + ' to ' + count(facts.trend) + ' months';
+          }
+          if (publicationReason === 'correction') {
+            summary = [[prior.left, facts.left], [prior.right, facts.right]]
+              .flatMap(([before, after]) => before.value !== after.value
+                ? [after.indicator + ' ' + formatSigned(before.value) + '% to ' + formatSigned(after.value) + '%']
+                : before.definition !== after.definition ? [after.indicator + ' definition updated'] : []).join(', ')
+              || 'Historical trend corrected';
+          }
+        }
+        return { id: version, number, createdAt, approvedAt, publicationReason, method: interpretation.method, summary };
+      }),
     };
   }
 

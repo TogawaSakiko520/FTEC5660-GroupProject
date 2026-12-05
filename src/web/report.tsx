@@ -1,9 +1,9 @@
-import { useEffect, useRef } from 'react';
+import { Fragment, useEffect, useRef } from 'react';
 import Chart from 'chart.js/auto';
 import {
   analysisLead, dataVersionMessage, displayPublished, evidenceRevisionDate, formatSigned, indicatorNames, interpretationParts, methodLabel,
-  monthLabel, publicationLabel, publisherNames,
-  researchSections, researchVersionLabel, seriesDefinitions, signalLabels,
+  monthLabel, publicationName, publisherNames,
+  researchSections, seriesDefinitions, signalLabels,
   type NoteDetail, type NoteFacts,
 } from '../domain.ts';
 import { macroIndicators, macroTitle } from '../macro.ts';
@@ -99,12 +99,14 @@ export function PrintableReport({ note }: { note: NoteDetail }) {
   function markReady() {
     ready.current?.setAttribute('data-print-ready', 'true');
   }
+  const name = publicationName(note.mode, interpretation.method, note.current.publicationReason);
+  const method = methodLabel(interpretation.method);
   return <div className="print-report" ref={ready} data-print-ready={facts.series === 'macro' ? 'true' : undefined}>
     <div className="print-kicker">CHINA MACRO FLASH NOTES</div>
     <h1>{facts.series === 'macro' ? macroTitle : seriesDefinitions[facts.series].title}</h1>
-    <p className="print-date">{monthLabel(note.month)} · {researchVersionLabel(note.current)}{note.mode === 'replay' ? ' · Historical replay' : ''}</p>
-    <p className="print-approval">{[displayPublished(approvedAt ?? createdAt), methodLabel(interpretation.method),
-      publicationLabel(note.current.publicationReason)].filter(Boolean).join(' · ')}</p>
+    <p className="print-date">{monthLabel(note.month)} · {name}</p>
+    <p className="print-approval">{[displayPublished(createdAt), method !== name && method,
+      approvedAt && 'Approved'].filter(Boolean).join(' · ')}</p>
     {facts.asOf && <p className="print-approval">{facts.series === 'macro' ? 'Evidence' : 'Context'} available through {displayPublished(facts.asOf)}</p>}
     {facts.series !== 'macro' && <>
       <h2>Key readings</h2>
@@ -114,14 +116,17 @@ export function PrintableReport({ note }: { note: NoteDetail }) {
       <SpreadChart facts={facts} onReady={markReady} />
       <TrendSources facts={facts} />
     </>}
-    <h2>Interpretation</h2>
-    {interpretation.method === 'Data version' && <p>{dataVersionMessage(note.current.analysisState)}</p>}
+    <h2>{interpretation.method === 'Data version' ? 'Analysis status' : 'Interpretation'}</h2>
+    {interpretation.method === 'Data version' && <p>{dataVersionMessage(note.current)}</p>}
     {interpretation.paragraphs.map((_, index) => (
       <section key={index} className="print-section">
         {interpretation.format === 'research' && <h3>{researchSections[index]}</h3>}
-        {interpretationParts(interpretation, index).map(({ text, evidenceIds }, part) =>
-          <p key={part}>{facts.series !== 'macro' && interpretation.format === 'research' && !interpretation.skill && index === 0 && analysisLead(facts) + ' '}
-            {text} {!!evidenceIds.length && <span className="print-references">[{evidenceIds.join(', ')}]</span>}</p>)}
+        {interpretationParts(interpretation, index).map(({ text, evidenceIds, quoteText }, part) =>
+          <Fragment key={part}>
+            <p>{facts.series !== 'macro' && interpretation.format === 'research' && !interpretation.skill && index === 0 && analysisLead(facts) + ' '}
+              {text} {!!evidenceIds.length && <span className="print-references">[{evidenceIds.join(', ')}]</span>}</p>
+            {quoteText && <blockquote lang={/\p{Script=Han}/u.test(quoteText) ? 'zh-CN' : 'en'}>{quoteText}</blockquote>}
+          </Fragment>)}
       </section>
     ))}
     {facts.series === 'macro' ? <>

@@ -1,11 +1,13 @@
 import Decimal from 'decimal.js';
-import type { MacroReading, MacroSnapshot } from './macro.ts';
+import type { MacroReading, MacroSnapshot, MacroValue } from './macro.ts';
 
 export type Mode = 'live' | 'replay';
 export type Series = 'prices' | 'money';
 export type Indicator = 'PPI' | 'CPI' | 'M1' | 'M2';
 export type DocumentKind = 'ppi' | 'cpi' | 'price-context' | 'money';
 export type Publisher = 'NBS' | 'PBOC' | 'MOF' | 'SAFE' | 'CFETS' | 'CHINABOND' | 'TMA';
+export const livePublishers = ['NBS', 'PBOC', 'MOF', 'SAFE', 'CFETS', 'CHINABOND'] as const;
+export type LivePublisher = (typeof livePublishers)[number];
 
 export const paragraphLimit = 1399;
 export const monthlyAnomalyThreshold = '0.5';
@@ -152,19 +154,28 @@ export interface Interpretation {
   activity?: ToolActivity[];
   fallbackReason?: string;
   generationMs?: number;
+  attributionReview?: { elapsedMs: number; recordedAt: string; checked: number; retained: number;
+    narrowed: number; status: 'completed' | 'unavailable' };
   skill?: { id: string; version: string };
   research?: ResearchAnalysis;
 }
 
+export interface SupportingQuote {
+  evidenceId: string;
+  start: number;
+  end: number;
+}
+
 export interface ResearchAnalysis {
   assessment: { text: string; readingIds: string[]; evidenceIds: string[] };
-  attribution: { findings: { kind: 'official' | 'inference'; text: string; evidenceIds: string[]; sourceQuote?: string }[];
-    evidenceGap?: string };
+  attribution: { findings: { kind: 'official' | 'inference'; text: string; evidenceIds: string[]; sourceQuote?: string;
+    supportingQuote?: SupportingQuote }[];
+    evidenceGap?: string; evidenceGapIds?: string[] };
   outlook: { condition: string; implication: string; watch: string; evidenceIds: string[] };
 }
 
 export type PublicationReason = 'initial' | 'correction' | 'coverage' | 'analysis-update';
-export type AnalysisState = 'pending' | 'unavailable';
+export type AnalysisState = 'awaiting-configuration' | 'queued' | 'generating' | 'pending' | 'unavailable';
 
 export interface FigureCheck {
   paragraph: number;
@@ -197,6 +208,7 @@ export interface NoteVersion {
   interpretation: Interpretation;
   publicationReason?: PublicationReason;
   analysisState?: AnalysisState;
+  analysisVersionId?: number;
 }
 
 export interface NoteDetail {
@@ -206,7 +218,7 @@ export interface NoteDetail {
   month: string;
   current: NoteVersion;
   history: (Pick<NoteVersion, 'id' | 'number' | 'createdAt' | 'approvedAt' | 'publicationReason'>
-    & { method: Interpretation['method'] })[];
+    & { method: Interpretation['method']; summary?: string })[];
 }
 
 export interface ReleaseRow {
@@ -220,13 +232,46 @@ export interface ReleaseRow {
   method?: Interpretation['method'];
 }
 
+export type ReplayStep = 'cpi-only' | 'complete';
+
+export interface MonthRange { from: string; to: string }
+
+export interface ReplayResult {
+  month: string;
+  step: ReplayStep;
+  rows: ReleaseRow[];
+  checks: CheckResult[];
+  documents: number;
+  drafts: number;
+}
+
+export interface SavedReplay {
+  month: string;
+  loaded: boolean;
+  rows: ReleaseRow[];
+  checks: CheckResult[];
+}
+
 export interface CheckResult {
   publisher: Publisher;
+  range?: MonthRange;
   checkedAt: string;
   articles: number;
   errors: string[];
   activity?: ToolActivity[];
-  collection?: { state: 'complete' | 'partial' | 'failed'; items: CollectionItem[] };
+  collection?: { state: 'complete' | 'partial' | 'failed'; items: CollectionItem[]; readings?: CollectionReading[];
+    inputs?: CollectionInput[]; lastVerified?: { checkedAt: string; readings: CollectionReading[] } };
+}
+
+export interface CollectionReading extends Pick<MacroValue, 'indicator' | 'value' | 'periodStart' | 'periodEnd'> {
+  url: string;
+}
+
+export interface CollectionInput {
+  label: string;
+  url: string;
+  origin: 'website' | 'archive';
+  reason?: string;
 }
 
 export interface CollectionItem {
@@ -236,10 +281,14 @@ export interface CollectionItem {
   stage: 'list' | 'fetch' | 'parse' | 'validation' | 'stored';
   reason?: string;
   url?: string;
+  value?: string;
+  previouslySaved?: boolean;
+  savedReading?: { value: string; url: string; verifiedAt: string };
 }
 
 export interface CollectionProgress {
   publisher: Publisher;
+  startedAt: string;
   phase: 'checking' | 'saving';
   items: CollectionItem[];
 }
@@ -276,12 +325,13 @@ export function displayPublished(value: string): string {
   }).format(new Date(value)) + ' China time';
 }
 
-export function researchVersionLabel(version: NoteVersion) {
-  return (version.approvedAt ? 'Approved version ' : 'Research version ') + version.number;
+export function publicationName(mode: Mode, method: Interpretation['method'], reason?: PublicationReason) {
+  return publicationLabel(reason) || (mode === 'replay' ? 'Historical replay'
+    : method === 'Data version' ? 'Verified data' : 'Research report');
 }
 
 export function methodLabel(method: Interpretation['method']) {
-  return method === 'DeepSeek' ? 'Agent-generated · DeepSeek' : method;
+  return method === 'DeepSeek' ? 'Agent-generated · DeepSeek' : method === 'Data version' ? 'Verified data' : method;
 }
 
 export function evidenceRevisionDate(source: Evidence) {
@@ -294,20 +344,27 @@ export function publicationLabel(reason?: PublicationReason) {
     : reason === 'analysis-update' ? 'Analysis added' : '';
 }
 
-export function dataVersionMessage(state?: AnalysisState) {
-  return state === 'pending' ? 'Verified data are available. Analysis is awaiting a retry.'
-    : state === 'unavailable' ? 'Verified data are available. Analysis is unavailable.'
-      : 'This version contains the verified data and sources.';
+export function dataVersionMessage({ analysisState, analysisVersionId }: NoteVersion) {
+  if (analysisVersionId) return 'Analysis has been published for these readings.';
+  if (analysisState === 'awaiting-configuration') return 'Analysis will start when the DeepSeek API key is configured.';
+  if (analysisState === 'queued') return 'Analysis is queued for the next available model slot.';
+  if (analysisState === 'generating') return 'DeepSeek is generating the interpretation.';
+  if (analysisState === 'pending') return 'Analysis is awaiting a retry.';
+  if (analysisState === 'unavailable') return 'The analysis task ended without a usable interpretation.';
+  return 'This publication contains the verified data and sources.';
 }
 
-export function interpretationParts(interpretation: Interpretation, index: number): Paragraph[] {
+export function interpretationParts(interpretation: Interpretation, index: number): (Paragraph & {
+  supportingQuote?: SupportingQuote; quoteText?: string;
+})[] {
   const attribution = interpretation.research?.attribution;
   if (index !== 1 || !attribution) return [interpretation.paragraphs[index]];
   return [
-    ...attribution.findings.map(({ kind, text, evidenceIds }) => ({
-      text: (kind === 'official' ? 'Official explanation. ' : 'Research inference. ') + text, evidenceIds,
+    ...attribution.findings.map(({ kind, text, evidenceIds, supportingQuote, sourceQuote }) => ({
+      text: (kind === 'official' ? 'Official explanation. ' : 'Research inference. ') + text,
+      evidenceIds, supportingQuote, quoteText: supportingQuote ? sourceQuote : undefined,
     })),
-    ...(attribution.evidenceGap ? [{ text: 'Evidence gap. ' + attribution.evidenceGap, evidenceIds: [] }] : []),
+    ...(attribution.evidenceGap ? [{ text: 'Evidence gap. ' + attribution.evidenceGap, evidenceIds: attribution.evidenceGapIds ?? [] }] : []),
   ];
 }
 

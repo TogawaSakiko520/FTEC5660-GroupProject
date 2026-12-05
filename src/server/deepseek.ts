@@ -91,10 +91,12 @@ export class ModelUnavailable extends Error {
 }
 
 export const deepSeekUrl = 'https://api.deepseek.com';
+export const missingModelKey = 'DeepSeek API key is not configured.';
+export const deepSeekConfigured = () => Boolean(process.env.DEEPSEEK_API_KEY?.trim());
 
 export function deepSeekHeaders() {
   const apiKey = process.env.DEEPSEEK_API_KEY?.trim();
-  if (!apiKey) throw new ModelUnavailable('DeepSeek API key is not configured.', false);
+  if (!apiKey) throw new ModelUnavailable(missingModelKey, false);
   return { authorization: 'Bearer ' + apiKey, 'content-type': 'application/json' };
 }
 

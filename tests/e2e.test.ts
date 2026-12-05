@@ -22,13 +22,18 @@ test('downloads October flashes and the monthly review as soon as their inputs a
   if (capture) await mkdir(capture, { recursive: true });
   try {
     const page = await browser.newPage({ viewport: { width: 1440, height: 1000 } });
+    const replays: string[] = [];
+    page.on('request', (request) => {
+      if (request.method() === 'POST' && new URL(request.url()).pathname === '/api/replays') replays.push(request.postDataJSON().month);
+    });
+    await page.route('**/*', (route) => new URL(route.request().url()).origin === origin ? route.continue() : route.abort());
     await page.goto(origin);
     await page.getByRole('button', { name: 'Historical replay', exact: true }).click();
-    await page.getByRole('button', { name: 'Load CPI first' }).click();
     const priceRow = page.getByRole('row').filter({ hasText: 'China Price Flash' }).filter({ hasText: 'October 2026' });
-    await priceRow.getByText('Waiting for data').waitFor();
-    await page.getByRole('button', { name: 'Run replay' }).click();
     await priceRow.getByText('Research ready').waitFor();
+    assert.deepEqual(replays, ['2026-10']);
+    assert.equal(await page.getByRole('button', { name: 'Load CPI first' }).count(), 0);
+    assert.ok(await page.getByRole('button', { name: 'Newer month' }).isDisabled());
     if (capture) await page.screenshot({ path: join(capture, 'monitor.png'), fullPage: true });
 
     for (const [label, spread, originDomain] of [
@@ -52,10 +57,12 @@ test('downloads October flashes and the monthly review as soon as their inputs a
       assert.ok(markdownPackage['spread-trend.png'].length > 1000);
       assert.ok(md.includes(spread + ' pp'));
       assert.ok(md.includes(outlook));
-      assert.ok(md.includes('Research version 1'));
+      assert.ok(md.includes('Historical replay'));
       assert.ok(md.includes('https://' + originDomain));
       const data = JSON.parse(strFromU8(markdownPackage['research-data.json']));
       assert.equal(data.approvedAt, null);
+      assert.equal(data.facts.trend.length, 6);
+      assert.ok(data.facts.trend.every(({ value, sources }: { value: string; sources: unknown[] }) => value !== null && sources.length === 2));
       assert.equal(data.facts.signal.code, 'SIGNIFICANT_ANOMALY');
       assert.equal(data.interpretation.paragraphs[2].text, outlook);
       assert.ok(data.facts.evidence.some((item: { url: string; excerpt: string }) => item.url.includes(originDomain) && item.excerpt));
@@ -82,10 +89,12 @@ test('downloads October flashes and the monthly review as soon as their inputs a
       if (capture) await pdf.saveAs(join(capture, pdf.suggestedFilename()));
 
       if (label === 'China Price Flash') {
+        await page.getByText('Review actions', { exact: true }).click();
         await page.getByRole('button', { name: 'Edit interpretation' }).click();
         const review = page.getByRole('textbox', { name: 'Interpretation paragraph 1' });
         await review.fill('Reviewed against the official year-over-year releases.');
         await page.getByRole('button', { name: 'Save changes' }).click();
+        await page.getByText('Review actions', { exact: true }).click();
         await page.getByRole('button', { name: 'Approve version' }).click();
         await page.getByText('Approved', { exact: true }).waitFor();
       }
@@ -126,22 +135,71 @@ test('downloads October flashes and the monthly review as soon as their inputs a
     assert.ok(bytes.includes(Buffer.from(fiscalLink!)));
     if (capture) await pdf.saveAs(join(capture, pdf.suggestedFilename()));
 
+    await page.getByRole('main').getByRole('button', { name: 'Release monitor', exact: true }).click();
+    const replayMonth = page.getByRole('combobox', { name: 'Replay month' });
+    await page.getByRole('button', { name: 'Older month' }).click();
+    await page.getByText('September 2026 archive ready').waitFor();
+    assert.deepEqual(replays, ['2026-10', '2026-09']);
+
+    let releaseAugust!: () => void;
+    let requestAugust!: () => void;
+    const delayedAugust = new Promise<void>((resolve) => { releaseAugust = resolve; });
+    const requestedAugust = new Promise<void>((resolve) => { requestAugust = resolve; });
+    await page.route('**/api/replays?month=2026-08', async (route) => {
+      requestAugust();
+      await delayedAugust;
+      await route.continue();
+    });
+    const augustFinished = page.waitForResponse((response) => response.request().method() === 'POST'
+      && new URL(response.url()).pathname === '/api/replays' && response.request().postDataJSON().month === '2026-08');
+    try {
+      await replayMonth.selectOption('2026-08');
+      await requestedAugust;
+      await replayMonth.selectOption('2026-07');
+      await page.getByText('July 2026 archive ready').waitFor();
+      await page.locator('.monthly-report-card').getByText(/of 19/).waitFor();
+    } finally { releaseAugust(); }
+    await augustFinished;
+    await page.getByRole('button', { name: 'Source status', exact: true }).click();
+    await page.locator('.headline-source-readings').first().getByText('July 2026', { exact: true }).first().waitFor();
+    await replayMonth.selectOption('2026-09');
+    await page.locator('.headline-source-readings').first().getByText('September 2026', { exact: true }).first().waitFor();
+    assert.equal(replays.filter((month) => month === '2026-09').length, 1);
+
+    await page.reload();
+    await page.getByRole('button', { name: 'Historical replay', exact: true }).click();
+    await priceRow.getByRole('button', { name: 'Open note' }).waitFor();
+    await page.getByRole('button', { name: 'Open monthly review' }).waitFor();
+    assert.equal(replays.filter((month) => month === '2026-10').length, 1);
+    const finishedReplay = page.waitForResponse((response) => response.request().method() === 'POST'
+      && new URL(response.url()).pathname === '/api/replays');
+    await page.getByRole('button', { name: 'Run replay' }).click();
+    assert.ok((await finishedReplay).ok());
+    await page.getByText('October 2026 archive ready').waitFor();
+    const monthlyHistory = await (await page.request.get(origin + '/api/notes/' + saved.noteId)).json();
+    assert.deepEqual(monthlyHistory.history.map(({ id }: { id: number }) => id), [saved.id]);
     const store = new Store(databaseUrl);
     try {
-      const docs = (await loadReplay('2026-10', 'complete')).filter((doc) => doc.month === '2026-10' && doc.kind !== 'money');
+      const docs = (await loadReplay('2026-10', 'complete')).filter((doc) => doc.month >= '2026-09' && doc.kind !== 'money');
       const agent = new ResearchAgent({ chat: async () => { throw new Error('Simulated model timeout'); } });
       await ingest(store, 'live', docs, { agent, now: () => new Date('2026-11-09T02:00:00Z') });
     } finally { await store.pool.end(); }
-    await page.getByRole('main').getByRole('button', { name: 'Release monitor', exact: true }).click();
+    await page.reload();
     await page.getByRole('button', { name: 'Live releases' }).click();
-    await priceRow.getByText('Data version', { exact: true }).waitFor();
+    await priceRow.getByText('Verified data', { exact: true }).waitFor();
+    const liveMonth = page.getByRole('combobox', { name: 'Report month' });
+    await page.getByRole('button', { name: 'Older month' }).click();
+    assert.equal(await liveMonth.inputValue(), '2026-09');
+    await page.getByRole('button', { name: 'Newer month' }).click();
+    assert.equal(await liveMonth.inputValue(), '2026-10');
     await priceRow.getByRole('button', { name: 'Open note' }).click();
-    await page.getByText('Verified data are available. Analysis is awaiting a retry.').waitFor();
+    await page.getByRole('heading', { name: 'Analysis status' }).waitFor();
+    await page.getByText('Analysis is awaiting a retry.').waitFor();
     const pendingDataZip = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Download Markdown' }).click();
     const dataZip = unzipSync(new Uint8Array(await readFile((await (await pendingDataZip).path())!)));
     const dataMarkdown = strFromU8(dataZip[Object.keys(dataZip).find((name) => name.endsWith('.md'))!]);
-    assert.match(dataMarkdown, /Data version[\s\S]*\+5\.0 pp[\s\S]*awaiting a retry/);
+    assert.match(dataMarkdown, /Verified data[\s\S]*\+5\.0 pp[\s\S]*awaiting a retry/);
     assert.ok(dataZip['spread-trend.png']?.length);
     const pendingDataPdf = page.waitForEvent('download');
     await page.getByRole('button', { name: 'Download PDF' }).click();

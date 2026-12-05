@@ -1,5 +1,59 @@
 [
   {
+    "file": "2026-05-cpi.html.gz",
+    "month": "2026-05",
+    "kind": "cpi",
+    "url": "https://www.stats.gov.cn/sj/zxfb/202606/t20260610_1963923.html"
+  },
+  {
+    "file": "2026-05-ppi.html.gz",
+    "month": "2026-05",
+    "kind": "ppi",
+    "url": "https://www.stats.gov.cn/sj/zxfb/202606/t20260610_1963922.html"
+  },
+  {
+    "file": "2026-05-money.html.gz",
+    "month": "2026-05",
+    "kind": "money",
+    "url": "https://www.pbc.gov.cn/diaochatongjisi/116219/116225/2026061217051611931/index.html"
+  },
+  {
+    "file": "2026-06-cpi.html.gz",
+    "month": "2026-06",
+    "kind": "cpi",
+    "url": "https://www.stats.gov.cn/sj/zxfb/202607/t20260709_1964084.html"
+  },
+  {
+    "file": "2026-06-ppi.html.gz",
+    "month": "2026-06",
+    "kind": "ppi",
+    "url": "https://www.stats.gov.cn/sj/zxfb/202607/t20260709_1964083.html"
+  },
+  {
+    "file": "2026-06-money.html.gz",
+    "month": "2026-06",
+    "kind": "money",
+    "url": "https://www.pbc.gov.cn/diaochatongjisi/116219/116225/2026071515025183948/index.html"
+  },
+  {
+    "file": "2026-07-cpi.html.gz",
+    "month": "2026-07",
+    "kind": "cpi",
+    "url": "https://www.stats.gov.cn/sj/zxfb/202608/t20260809_1965008.html"
+  },
+  {
+    "file": "2026-07-ppi.html.gz",
+    "month": "2026-07",
+    "kind": "ppi",
+    "url": "https://www.stats.gov.cn/sj/zxfb/202608/t20260809_1965007.html"
+  },
+  {
+    "file": "2026-07-money.html.gz",
+    "month": "2026-07",
+    "kind": "money",
+    "url": "https://www.pbc.gov.cn/diaochatongjisi/116219/116225/2026081416320925645/index.html"
+  },
+  {
     "file": "2026-08-cpi.html.gz",
     "month": "2026-08",
     "kind": "cpi",

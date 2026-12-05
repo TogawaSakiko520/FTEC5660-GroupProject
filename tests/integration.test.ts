@@ -3,6 +3,8 @@ import { test } from 'node:test';
 import { buildFacts } from '../src/domain.ts';
 import { macroSnapshot, type MacroId } from '../src/macro.ts';
 import { ResearchAgent } from '../src/server/agent.ts';
+import { claimAnalysis, enqueueAnalysis, finishAnalysis, recoverExpiredAnalysis } from '../src/server/analysis-jobs.ts';
+import { createApp } from '../src/server/app.ts';
 import { OfficialCrawler } from '../src/server/crawler.ts';
 import { archivePassages } from '../src/server/context.ts';
 import { renderMarkdown } from '../src/server/exports.ts';
@@ -11,6 +13,7 @@ import { loadMacroReplay } from '../src/server/macro-crawler.ts';
 import { archiveMacro, readMacro } from '../src/server/macro-store.ts';
 import { extractDocument, loadReplay, OfficialFetchError } from '../src/server/sources.ts';
 import { Store } from '../src/server/store.ts';
+import { reportSkill } from '../src/server/skills.ts';
 import { ingest, Workflow } from '../src/server/workflow.ts';
 import { cleanTestDatabase } from './test-database.ts';
 
@@ -52,7 +55,7 @@ function validDraft(task: ReturnType<typeof taskInput>, gasoline = false): Choic
 test('collects a missing official reading, loads report skills, and executes bounded evidence tools', async () => {
   const store = new Store(await cleanTestDatabase());
   try {
-    const documents = await loadReplay('2026-10', 'complete');
+    const documents = (await loadReplay('2026-10', 'complete')).filter(({ month }) => month >= '2026-08');
     const expected = { '2026-08': ['3', '-3.4'], '2026-09': ['4.1', '-4'], '2026-10': ['5', '-2.7'] };
     for (const [month, [price, money]] of Object.entries(expected)) {
       assert.equal(buildFacts('prices', month, documents)?.gap, price);
@@ -89,7 +92,21 @@ test('collects a missing official reading, loads report skills, and executes bou
     const fetched: string[] = [];
     const loaded = new Set<string>();
     let attributionRepairs = 0;
-    const chat: Chat = async (messages, { force, finish } = {}) => {
+    let attributionReviews = 0;
+    const chat: Chat = async (messages, { force, finish, tools } = {}) => {
+      if (messages[0].content?.startsWith('You are an independent evidence editor')) {
+        attributionReviews++;
+        assert.deepEqual(messages.map(({ role }) => role), ['system', 'user']);
+        assert.equal(finish, true);
+        assert.equal(tools, undefined);
+        const input = JSON.parse(messages[1].content!);
+        assert.deepEqual(Object.keys(input).sort(), ['findings', 'month']);
+        assert.deepEqual(Object.keys(input.findings[0]).sort(), ['index', 'sources', 'text']);
+        assert.equal(input.findings[0].text, 'Gasoline prices rose 22.4% YoY.');
+        return { finish_reason: 'stop', message: { content: JSON.stringify({ reviews: [{
+          index: 0, verdict: 'supported', evidenceId: 'CPI_CONTEXT', sourceQuote: '汽油价格上涨22.4%',
+        }] }) } };
+      }
       const input = taskInput(messages);
       if (messages[0].content?.startsWith('Write only the attribution section')) {
         attributionRepairs++;
@@ -164,21 +181,29 @@ test('collects a missing official reading, loads report skills, and executes bou
       releaseAnalysis.resolve();
     }
     const first = await running;
-    assert.deepEqual(first, { documents: documents.length, drafts: 7 });
+    assert.deepEqual(first, { documents: documents.filter((doc) => doc.month >= '2026-09').length, drafts: 5 });
     assert.equal(checksNbs, 1);
     assert.equal(ppiRequests, 2);
     assert.deepEqual(new Set(fetched), new Set([future, valid]));
     const checks = (await store.checks()).flatMap(({ activity }) => activity ?? []);
     assert.ok(checks.some(({ tool, sourceIds }) => tool === 'collect_official_releases' && sourceIds.includes('PPI')));
-    assert.ok(checks.some(({ tool, result }) => tool === 'lookup_official_context' && result === 'No verified matching passage.'));
-    assert.ok(checks.some(({ tool, sourceIds }) => tool === 'get_readings' && sourceIds.includes('MACRO_TSF_YOY')));
+    assert.ok(checks.every(({ tool }) => tool === 'collect_official_releases'));
     assert.deepEqual(await workflow.check(), { documents: 0, drafts: 0 });
 
     const price = (await store.releases('live')).find((row) => row.month === '2026-10' && row.series === 'prices')!;
     const original = (await store.note(price.noteId!)).current;
     assert.equal(original.interpretation.method, 'DeepSeek');
     assert.equal(attributionRepairs, 1);
+    assert.equal(attributionReviews, 1);
     assert.equal(original.interpretation.research?.attribution.findings[0].text, 'Gasoline prices rose 22.4% YoY.');
+    assert.equal(original.interpretation.research?.attribution.findings[0].supportingQuote?.evidenceId, 'CPI_CONTEXT');
+    assert.equal(original.interpretation.attributionReview?.retained, 1);
+    assert.ok(original.interpretation.activity?.some(({ tool }) => tool === 'lookup_official_context'));
+    assert.ok(original.interpretation.activity?.every(({ month }) => month === '2026-10'));
+    const money = (await store.releases('live')).find((row) => row.month === '2026-10' && row.series === 'money')!;
+    const moneyActivity = (await store.note(money.noteId!)).current.interpretation.activity;
+    assert.ok(moneyActivity?.some(({ tool, result }) => tool === 'lookup_official_context' && result === 'No verified matching passage.'));
+    assert.ok(moneyActivity?.some(({ tool, sourceIds }) => tool === 'get_readings' && sourceIds.includes('MACRO_TSF_YOY')));
     assert.equal(original.facts.evidence.find(({ id }) => id === 'PBOC_POLICY')?.url, valid);
 
     await archiveMacro(store, 'live', await loadMacroReplay('2026-10'));
@@ -209,6 +234,134 @@ test('waits for undiscovered readings and records parsing problems without retry
     [['CPI', 'needs-review', 'parse'], ['PPI', 'waiting', 'list']]);
 });
 
+test('replays a newly archived month offline and excludes a correction confirmed after its cutoff', async (context) => {
+  const databaseUrl = await cleanTestDatabase();
+  const store = new Store(databaseUrl);
+  context.after(() => store.pool.end());
+  const month = '2026-11';
+  const documents = (await loadReplay('2026-10', 'complete'))
+    .filter((doc) => doc.month === '2026-10' && doc.kind !== 'price-context')
+    .map((doc) => ({
+      ...doc, month, publishedAt: doc.kind === 'money' ? '2026-12-14T17:00:00+08:00' : '2026-12-09T09:30:00+08:00',
+      fetchedAt: '2026-12-15T00:00:00Z',
+      observations: doc.observations.map((reading) => ({ ...reading, month })),
+    }));
+  const cpi = documents.find(({ kind }) => kind === 'cpi')!;
+  await store.storeBatch('live', [...documents, {
+    ...cpi, availableAt: '2027-01-03T00:00:00+08:00',
+    observations: cpi.observations.map((reading) => ({ ...reading, value: '9.9' })),
+  }], []);
+  const app = await createApp({
+    databaseUrl, scheduled: false,
+    workflow: (db) => new Workflow(db, new ResearchAgent({
+      crawler: new OfficialCrawler(async () => assert.fail('Replay must use the saved archive')),
+      chat: async () => assert.fail('Historical replay must run offline'),
+    }), { check: async () => assert.fail('Replay must not collect live market data') },
+    () => new Date('2027-01-03T08:00:00Z')),
+  });
+  context.after(() => app.close());
+  const catalog = await app.inject('/api/releases');
+  assert.equal(catalog.json().replayMonths[0], month);
+  const endpoint = '/api/replays?month=' + month;
+  assert.equal((await app.inject(endpoint)).json().loaded, false);
+  const run = () => app.inject({ method: 'POST', url: '/api/replays', payload: { month, step: 'complete' } });
+  const first = await run();
+  assert.equal(first.statusCode, 200, first.body);
+  const saved = (await app.inject(endpoint)).json();
+  assert.equal(saved.loaded, true);
+  assert.deepEqual(saved.rows.filter(({ noteId }: { noteId: number | null }) => noteId)
+    .map(({ series, gap }: { series: string; gap: string }) => [series, gap]).sort(),
+  [['money', '-2.7'], ['prices', '5']]);
+  const archive = await store.documents('replay', true);
+  assert.equal(archive.find((doc) => doc.month === month && doc.kind === 'cpi')?.url, cpi.url);
+  assert.ok(archive.every((doc) => doc.observations.every(({ value }) => value !== '9.9')));
+  assert.equal((await run()).json().drafts, 0);
+});
+
+test('records only readings collected in the latest source check', async () => {
+  const store = new Store(await cleanTestDatabase());
+  const month = '2026-10';
+  try {
+    const [cpi] = (await loadReplay(month, 'complete')).filter((doc) => doc.month === month && doc.kind === 'cpi');
+    const fiscal = (await loadMacroReplay(month)).find(({ kind, values }) => kind === 'fiscal'
+      && values.some(({ periodEnd }) => periodEnd.startsWith(month)))!;
+    let noNewReadings = false;
+    const crawler = new OfficialCrawler(async (publisher) => ({
+      candidates: publisher === 'NBS' && !noNewReadings ? [{ kind: 'cpi', url: cpi.url, referenceMonth: month }] : [],
+      errors: [], listsChecked: 1,
+    }), async () => cpi.html);
+    const workflow = new Workflow(store, new ResearchAgent({ crawler }), {
+      check: async () => ({
+        releases: noNewReadings ? [] : [fiscal],
+        checks: [{ publisher: 'MOF', checkedAt: new Date().toISOString(), articles: noNewReadings ? 0 : 1,
+          errors: [], collection: { state: 'complete', items: [] } }],
+      }),
+    }, () => new Date('2026-11-21T00:00:00Z'));
+
+    await workflow.check(true);
+    const checks = await store.checks();
+    assert.deepEqual(checks.find(({ publisher }) => publisher === 'NBS')?.collection?.readings, [{
+      indicator: 'CPI', value: '0.7', periodStart: '2026-10-01', periodEnd: '2026-10-31', url: cpi.url,
+    }]);
+    assert.ok(checks.find(({ publisher }) => publisher === 'MOF')?.collection?.readings?.some((reading) =>
+      reading.indicator === 'BUDGET_REVENUE_YTD' && reading.value === '4.9'
+      && reading.periodStart === '2026-01-01' && reading.periodEnd === '2026-10-31'));
+
+    noNewReadings = true;
+    await workflow.check(true);
+    const next = await store.checks();
+    const nbs = next.find(({ publisher }) => publisher === 'NBS')?.collection;
+    assert.deepEqual(nbs?.readings, []);
+    assert.ok(nbs?.items.some((item) => item.indicator === 'CPI' && item.value === '0.7' && item.previouslySaved));
+    assert.deepEqual(next.find(({ publisher }) => publisher === 'MOF')?.collection?.readings, []);
+    assert.ok((await readMacro(store, 'live')).some(({ indicator }) => indicator === 'BUDGET_REVENUE_YTD'));
+  } finally { await store.pool.end(); }
+});
+
+test('waits for model configuration without spending an attempt and publishes one linked interpretation after restart', async (test) => {
+  const url = await cleanTestDatabase();
+  let store = new Store(url);
+  test.mock.method(ResearchAgent.prototype, 'write', async () => { throw new Error('An unconfigured agent must not be called.'); });
+  const missingKey = process.env.DEEPSEEK_API_KEY;
+  delete process.env.DEEPSEEK_API_KEY;
+  try {
+    const now = () => new Date('2026-11-10T04:00:00Z');
+    const docs = (await loadReplay('2026-10', 'complete')).filter((doc) => doc.month === '2026-10' && doc.kind !== 'money');
+    assert.equal((await ingest(store, 'live', docs, { now })).drafts, 1);
+    const { noteId } = (await store.releases('live')).find(({ series }) => series === 'prices')!;
+    const before = await store.note(noteId!);
+    assert.equal(before.current.analysisState, 'awaiting-configuration');
+    assert.equal(before.current.interpretation.method, 'Data version');
+    assert.match(renderMarkdown(before), /## Analysis status\n\nAnalysis will start when the DeepSeek API key is configured/);
+    assert.equal((await ingest(store, 'live', [], { now })).drafts, 0);
+    assert.deepEqual((await store.pool.query('SELECT claim, failures FROM analysis_jobs')).rows, [{ claim: 0, failures: 0 }]);
+
+    await store.pool.end();
+    store = new Store(url);
+    test.mock.restoreAll();
+    const agent = new ResearchAgent({ chat: async (messages, { force, tools } = {}) => {
+      const task = taskInput(messages);
+      if (force) return requestTool('load_skill', { id: task.skillId });
+      assert.ok(!tools?.some(({ function: entry }) => entry.name === 'lookup_official_context'));
+      return validDraft(task);
+    } });
+    assert.equal((await ingest(store, 'live', [], { agent, now })).drafts, 1);
+    const history = await store.note(noteId!);
+    assert.equal(history.current.publicationReason, 'analysis-update');
+    assert.equal(history.current.interpretation.paragraphs.length, 3);
+    assert.equal(history.history.length, 2);
+    const old = (await store.note(noteId!, before.current.id)).current;
+    assert.deepEqual(old.facts, before.current.facts);
+    assert.equal(old.analysisVersionId, history.current.id);
+    assert.equal((await ingest(store, 'live', [], { agent, now })).drafts, 0);
+    assert.deepEqual((await store.pool.query('SELECT claim, failures FROM analysis_jobs')).rows, [{ claim: 1, failures: 0 }]);
+  } finally {
+    if (missingKey === undefined) delete process.env.DEEPSEEK_API_KEY;
+    else process.env.DEEPSEEK_API_KEY = missingKey;
+    await store.pool.end();
+  }
+});
+
 test('publishes data on timeout, resumes the frozen job after restart, and versions same-date corrections', async () => {
   const url = await cleanTestDatabase();
   let store = new Store(url);
@@ -224,7 +377,7 @@ test('publishes data on timeout, resumes the frozen job after restart, and versi
     const initial = (await store.note(price.noteId!)).current;
     assert.equal(initial.interpretation.method, 'Data version');
     assert.equal(initial.analysisState, 'pending');
-    assert.match(renderMarkdown(await store.note(price.noteId!)), /Data version[\s\S]*\+5\.0 pp[\s\S]*awaiting a retry/);
+    assert.match(renderMarkdown(await store.note(price.noteId!)), /Verified data[\s\S]*\+5\.0 pp[\s\S]*awaiting a retry/);
     assert.deepEqual(await ingest(store, 'live', [], { agent: failure, now: clock }), { documents: 0, drafts: 0 });
 
     await archivePassages(store, 'live', [{ html: '<p>Later-discovered official commentary.</p>', evidence: {
@@ -297,6 +450,67 @@ test('publishes data on timeout, resumes the frozen job after restart, and versi
     assert.equal(repairAttempts, 3);
     assert.equal((await store.note(price.noteId!)).current.analysisState, 'unavailable');
     assert.equal((await store.note(price.noteId!)).history.length, 3);
+  } finally { await store.pool.end(); }
+});
+
+test('limits started attempts across expired leases and never republishes the data version', async () => {
+  const store = new Store(await cleanTestDatabase());
+  const at = (minutes: string) => new Date('2026-11-16T00:' + minutes + ':00Z');
+  try {
+    const facts = buildFacts('prices', '2026-10', await loadReplay('2026-10', 'complete'))!;
+    await enqueueAnalysis(store, 'live', { facts, evidence_pool: [], skill: await reportSkill('prices'),
+      activity: [], reason: 'initial' });
+    const [first] = await claimAnalysis(store, 'live', at('00'));
+    assert.equal(first.claim, 1);
+    assert.equal(await recoverExpiredAnalysis(store, 'live', at('02')), 1);
+    assert.equal(await finishAnalysis(store, first, {
+      facts, pool: [], activity: [], generationMs: 0, error: 'Late result', retryable: true,
+    }, at('02')), 0);
+    assert.deepEqual(await claimAnalysis(store, 'live', at('06')), []);
+    const [second] = await claimAnalysis(store, 'live', at('07'));
+    assert.equal(second.claim, 2);
+    assert.equal(await recoverExpiredAnalysis(store, 'live', at('09')), 0);
+    assert.deepEqual(await claimAnalysis(store, 'live', at('16')), []);
+    const [third] = await claimAnalysis(store, 'live', at('17'));
+    assert.equal(third.claim, 3);
+    assert.equal(await recoverExpiredAnalysis(store, 'live', at('19')), 0);
+    assert.deepEqual(await claimAnalysis(store, 'live', at('40')), []);
+    const [row] = await store.currentNotes('live');
+    const note = await store.note(row.id);
+    assert.equal(note.history.length, 1);
+    assert.equal(note.current.analysisState, 'unavailable');
+  } finally { await store.pool.end(); }
+});
+
+test('publishes one October trend coverage update and repeats replay stages from the selected archive', async () => {
+  const store = new Store(await cleanTestDatabase());
+  const month = '2026-10';
+  try {
+    const all = await loadReplay(month, 'complete');
+    await ingest(store, 'replay', all.filter((doc) => doc.month >= '2026-08'));
+    const earlier = (await store.releases('replay')).filter((row) => row.month === month);
+    const workflow = new Workflow(store);
+    const replay = await workflow.replay(month, 'complete');
+    assert.equal(replay.rows.length, 2);
+    assert.ok((await store.currentNotes('replay')).every(({ period }) => period >= '2026-08'));
+    for (const row of earlier) {
+      const note = await store.note(row.noteId!);
+      const facts = note.current.facts;
+      assert.notEqual(facts.series, 'macro');
+      if (facts.series === 'macro') assert.fail('Expected a flash report.');
+      assert.equal(note.current.publicationReason, 'coverage');
+      assert.equal(note.history[0].summary, 'Trend coverage: 3 to 6 months');
+      assert.equal(note.history.length, 2);
+      assert.deepEqual(facts.trend.map(({ value }) => value),
+        row.series === 'prices' ? ['2.7', '3.1', '3', '3', '4.1', '5'] : ['-3.1', '-4', '-3.7', '-3.4', '-4', '-2.7']);
+      assert.ok(facts.trend.every(({ sources }) => sources?.length === 2));
+      const old = (await store.note(row.noteId!, note.history[1].id)).current.facts;
+      assert.ok(old.series !== 'macro' && old.trend.filter(({ value }) => value !== null).length === 3);
+    }
+    const staged = await workflow.replay(month, 'cpi-only');
+    assert.deepEqual(staged.rows.map(({ available, noteId }) => ({ available, noteId })), [{ available: ['CPI'], noteId: null }]);
+    assert.deepEqual(staged.checks.find(({ publisher }) => publisher === 'NBS')?.collection?.readings?.map(({ indicator }) => indicator), ['CPI']);
+    assert.equal((await workflow.replay(month, 'complete')).drafts, 0);
   } finally { await store.pool.end(); }
 });
 

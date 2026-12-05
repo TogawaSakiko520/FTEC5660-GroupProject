@@ -8,6 +8,7 @@ import { paragraphsSchema } from './deepseek.ts';
 import { Exporter } from './exports.ts';
 import { macroMonths, readMacro } from './macro-store.ts';
 import { replayArticles } from './sources.ts';
+import { livePublishers, type Series } from '../domain.ts';
 import { Store, WorkflowError } from './store.ts';
 import { Workflow } from './workflow.ts';
 
@@ -20,14 +21,28 @@ interface Options {
   dev?: boolean;
   scheduled?: boolean;
   logger?: boolean;
+  workflow?: (store: Store) => Workflow;
 }
 
 export async function createApp(options: Options) {
   const app = Fastify({ logger: options.logger ?? false });
   const store = new Store(options.databaseUrl);
-  const workflow = new Workflow(store);
+  const workflow = options.workflow?.(store) ?? new Workflow(store);
   const exporter = new Exporter();
-  const months = [...new Set((await replayArticles()).map((article) => article.month))].sort().reverse();
+  const archives = await replayArticles();
+  const bundledMonths = [...new Set(archives.map((article) => article.month))];
+  const replayMonthSchema = z.string().regex(/^20\d{2}-(0[1-9]|1[0-2])$/);
+  const replaySeries = async (month: string): Promise<Series[]> => {
+    if (!bundledMonths.includes(month)) {
+      if ((await workflow.replayArchiveMonths()).includes(month)) return ['prices', 'money'];
+      throw new WorkflowError(400, 'No verified replay archive is available for this month.');
+    }
+    const kinds = new Set(archives.filter((article) => article.month === month).map(({ kind }) => kind));
+    const expected: Series[] = [];
+    if (kinds.has('cpi') && kinds.has('ppi')) expected.push('prices');
+    if (kinds.has('money')) expected.push('money');
+    return expected;
+  };
   let schedule: ReturnType<typeof setInterval> | undefined;
   let closeVite: (() => Promise<void>) | undefined;
 
@@ -47,11 +62,15 @@ export async function createApp(options: Options) {
 
   app.get('/api/releases', async (request) => {
     const { mode } = z.object({ mode: modeSchema }).parse(request.query);
-    const [rows, checks, catalog] = await Promise.all([
-      store.releases(mode), mode === 'live' ? store.checks() : [], macroMonths(store, mode),
+    const [rows, checks, catalog, monthlyReportMonths, archivedMonths] = await Promise.all([
+      store.releases(mode), mode === 'live' ? store.checks() : [], macroMonths(store, mode), store.monthlyReportMonths(mode),
+      workflow.replayArchiveMonths(),
     ]);
-    return { rows, checks, checking: mode === 'live' && workflow.checking, replayMonths: months, macroMonths: catalog,
-      collectionProgress: mode === 'live' ? workflow.collectionProgress : [], analyzing: mode === 'live' && workflow.analyzing };
+    const months = [...new Set([...bundledMonths, ...archivedMonths])].sort().reverse();
+    return { rows, checks: checks.filter(({ publisher }) => livePublishers.some((source) => source === publisher)),
+      checking: mode === 'live' && workflow.checking, replayMonths: months, macroMonths: catalog, monthlyReportMonths, demoSources: workflow.demoSources,
+      collectionProgress: mode === 'live' ? workflow.collectionProgress : [], analyzing: mode === 'live' && workflow.analyzing,
+      collectionRange: mode === 'live' ? workflow.collectionRange : undefined };
   });
 
   app.get('/api/macro', async (request): Promise<MacroView> => {
@@ -71,13 +90,22 @@ export async function createApp(options: Options) {
       approved: Boolean(note?.approved_at), method: note?.method };
   });
 
-  app.post('/api/checks', async () => workflow.check(true));
+  app.post('/api/checks', async (request) => {
+    const range = z.object({ from: z.string(), to: z.string() }).optional().parse(request.body);
+    return workflow.check(true, range);
+  });
+
+  app.get('/api/replays', async (request) => {
+    const { month } = z.object({ month: replayMonthSchema }).parse(request.query);
+    return workflow.savedReplay(month, await replaySeries(month));
+  });
 
   app.post('/api/replays', async (request) => {
     const { month, step } = z.object({
-      month: z.string().refine((value) => months.includes(value)),
+      month: replayMonthSchema,
       step: z.enum(['cpi-only', 'complete']).default('complete'),
     }).parse(request.body);
+    await replaySeries(month);
     return workflow.replay(month, step);
   });
 

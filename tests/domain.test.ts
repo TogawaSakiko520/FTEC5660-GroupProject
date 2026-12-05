@@ -4,10 +4,71 @@ import {
   buildFacts, definitionFor, evaluateMacroSignal, shiftMonth, type DocumentKind, type Indicator, type SourceDocument,
 } from '../src/domain.ts';
 import { macroBasis, macroSnapshot, type MacroId, type MacroReading } from '../src/macro.ts';
-import { researchInterpretation } from '../src/server/research-output.ts';
+import { researchInterpretation, reviewAttribution } from '../src/server/research-output.ts';
 import { parseMarket } from '../src/server/macro-market.ts';
+import { loadMacroReplay, MacroCrawler } from '../src/server/macro-crawler.ts';
 import { parseMacroArticle } from '../src/server/macro-sources.ts';
-import { withPublisherRequest } from '../src/server/sources.ts';
+import { discoverSource, OfficialCheck, OfficialFetchError, withPublisherRequest } from '../src/server/sources.ts';
+import { collectionScope } from '../src/server/workflow.ts';
+
+test('shares an official request and gives transient failures one retry per check', async () => {
+  let requests = 0;
+  const check = new OfficialCheck(async () => {
+    if (++requests === 1) throw new OfficialFetchError('Timed out', true);
+    return 'official response';
+  });
+  const url = 'https://www.stats.gov.cn/sj/zxfb/';
+  const pair = await Promise.all([check.read(url, 'NBS'), check.read(url, 'NBS', 12_000, true)]);
+  assert.deepEqual(pair, ['official response', 'official response']);
+  assert.equal(await check.read(url, 'NBS'), 'official response');
+  assert.equal(requests, 2);
+
+  let failed = 0;
+  const unavailable = new OfficialCheck(async () => {
+    failed++;
+    throw new OfficialFetchError('Timed out again', true);
+  });
+  await assert.rejects(unavailable.read(url, 'NBS'), /Timed out again/);
+  await assert.rejects(unavailable.read(url, 'NBS'), /Timed out again/);
+  assert.equal(failed, 2);
+});
+
+test('treats an official index navigation link as navigation and reads the actual announcement', async () => {
+  const announcement = (await loadMacroReplay('2026-10')).find(({ kind }) => kind === 'omo');
+  assert.ok(announcement);
+  const index = 'https://www.pbc.gov.cn/zhengcehuobisi/125207/125213/125431/125475/index.html';
+  const calls: string[] = [];
+  const crawler = new MacroCrawler(async (url) => {
+    calls.push(url);
+    if (url === index) return '<a href="index.html#top">公开市场业务交易公告</a>'
+      + '<a href="' + announcement.url + '">公开市场业务交易公告</a>';
+    if (url === announcement.url) return announcement.html;
+    throw new Error('Unrelated source omitted by the test.');
+  });
+  const result = await crawler.check(true, undefined, undefined, {
+    now: new Date('2026-10-31T09:00:00+08:00'), months: ['2026-10'],
+  });
+  assert.equal(calls.filter((url) => url === index).length, 1);
+  assert.ok(result.releases.some(({ url }) => url === announcement.url));
+});
+
+test('rolls the collection range across the China-time year boundary and searches later official pages', async () => {
+  assert.deepEqual(collectionScope(new Date('2026-12-31T16:00:00Z')).months, ['2026-11', '2026-12', '2027-01']);
+  const start = 'https://www.stats.gov.cn/sj/zxfb/';
+  const detail = (month: string, label: string) => '<li><a href="./202607/t20260709_1964083.html">2026年' + month
+    + '月份' + label + '</a><span>2026-07-09</span></li>';
+  const fetched: string[] = [];
+  const found = await discoverSource('NBS', async (url) => {
+    fetched.push(url);
+    if (url === start) return '<script>createPageHTML(7, 0, "index", "html");</script>'
+      + detail('7', '工业生产者出厂价格同比上涨')
+      + '<a href="/sj/zxfb/202001/t20200112_123.html">Navigation</a>';
+    if (url === start + 'index_1.html') return detail('6', '工业生产者出厂价格同比上涨');
+    return '';
+  }, ['2026-06']);
+  assert.ok(fetched.includes(start + 'index_1.html'));
+  assert.deepEqual(found.candidates.map(({ referenceMonth }) => referenceMonth), ['2026-06']);
+});
 
 test('runs publishers independently and passes a released slot to the next request', async () => {
   let release!: () => void;
@@ -25,6 +86,48 @@ test('runs publishers independently and passes a released slot to the next reque
   const results = await Promise.allSettled(nbs);
   assert.deepEqual(started.slice(-2), ['NBS-4', 'NBS-5']);
   assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 5);
+});
+
+test('replaces a headline-only citation with a claim-specific quote and retains context on review failure', async () => {
+  const headline = '从同比看，全国PPI上涨5.7%。';
+  const coal = '煤炭开采和洗选业价格上涨36.6%；上述行业合计影响PPI同比上涨约6.14个百分点。';
+  const gas = '石油和天然气开采业价格上涨35.0%。';
+  const excerpt = headline + coal + gas;
+  const facts = buildFacts('prices', '2026-10', [
+    release('ppi', 'PPI', '2026-10', '5.7'), release('cpi', 'CPI', '2026-10', '0.7'),
+    { ...release('price-context', 'PPI', '2026-10', '5.7'), observations: [],
+      commentary: [{ id: 'PPI_CONTEXT', locator: 'Producer price commentary', excerpt }] },
+  ])!;
+  const draft = researchInterpretation({ finish_reason: 'stop', message: { content: JSON.stringify({
+    assessment: { text: 'Producer inflation increased.', readingIds: ['PPI'], evidenceIds: ['PPI'] },
+    attribution: { findings: [
+      { kind: 'official', text: 'Coal drove the entire rise.', evidenceIds: ['PPI_CONTEXT'], sourceQuote: headline },
+      { kind: 'official', text: 'Oil and gas extraction prices rose.', evidenceIds: ['PPI_CONTEXT'], sourceQuote: headline },
+      { kind: 'inference', text: 'Input costs may remain elevated.', evidenceIds: ['PPI'] },
+    ] },
+    outlook: { condition: 'If input prices rise.', implication: 'Producer prices could stay firm.', watch: 'Watch prices.', evidenceIds: ['PPI'] },
+  }) } }, facts);
+  const signal = new AbortController().signal;
+  const reviewed = await reviewAttribution(draft, facts, async (messages) => {
+    assert.equal(messages.length, 2);
+    assert.ok(!messages[1].content?.includes('sourceQuote'));
+    return { finish_reason: 'stop', message: { content: JSON.stringify({ reviews: [
+      { index: 0, verdict: 'partially_supported', text: 'Coal mining and washing prices rose.', evidenceId: 'PPI_CONTEXT',
+        sourceQuote: '煤炭开采和洗选业价格上涨36.6%；' },
+      { index: 1, verdict: 'supported', evidenceId: 'PPI_CONTEXT', sourceQuote: gas },
+    ] }) } };
+  }, signal);
+  const findings = reviewed.research!.attribution.findings;
+  assert.equal(findings[0].text, 'Coal mining and washing prices rose.');
+  assert.deepEqual(findings.slice(0, 2).map(({ supportingQuote }) =>
+    excerpt.slice(supportingQuote!.start, supportingQuote!.end)), [coal, gas]);
+  assert.equal(reviewed.attributionReview!.narrowed, 1);
+
+  const failed = await reviewAttribution(draft, facts, async () => { throw new Error('Review timed out'); }, signal);
+  assert.deepEqual(failed.paragraphs[0], draft.paragraphs[0]);
+  assert.deepEqual(failed.paragraphs[2], draft.paragraphs[2]);
+  assert.deepEqual(failed.research?.attribution.findings.map(({ kind }) => kind), ['inference']);
+  assert.match(failed.paragraphs[1].text, /Independent citation review was unavailable/);
 });
 
 function release(kind: DocumentKind, indicator: Indicator, month: string, value: string): SourceDocument {
@@ -164,4 +267,22 @@ test('corrects a sourced percentage without filtering dates, points, or scenario
   assert.match(narrowed.paragraphs[1].text, /available sources did not verify/);
   draft.attribution.findings[0].text = 'The release reported higher gasoline prices.';
   assert.match(validate().paragraphs[1].text, /higher gasoline prices/);
+
+  const withReadingLinks = {
+    ...draft,
+    assessment: { ...draft.assessment, text: 'CPI was {{reading:CPI}}% and the spread was {{reading:SPREAD}}pp.', evidenceIds: ['PPI'] },
+    attribution: { ...draft.attribution, evidenceGap: 'The release reports {{reading:CPI}}, with limited information on demand.' },
+    outlook: { ...draft.outlook, watch: 'Compare the next CPI release with {{reading:CPI}}.' },
+  };
+  const linked = researchInterpretation({ finish_reason: 'stop', message: { content: JSON.stringify(withReadingLinks) } }, facts);
+  assert.deepEqual(linked.paragraphs[0].evidenceIds, ['PPI', 'CPI']);
+  assert.equal(linked.paragraphs[0].text, 'CPI was +0.7% and the spread was +5.0 pp.');
+  assert.deepEqual(linked.research?.attribution.evidenceGapIds, ['CPI']);
+  assert.deepEqual(linked.paragraphs[2].evidenceIds, ['PPI', 'CPI']);
+  withReadingLinks.outlook.watch = 'Compare the next CPI release with +0.7%.';
+  assert.throws(() => researchInterpretation({ finish_reason: 'stop', message: { content: JSON.stringify(withReadingLinks) } }, facts),
+    /Verified readings with that value: \{\{reading:CPI\}\}.*2026-10-01 to 2026-10-31.*sources CPI/);
+  withReadingLinks.outlook.watch = 'Check {{reading:UNVERIFIED}}.';
+  assert.throws(() => researchInterpretation({ finish_reason: 'stop', message: { content: JSON.stringify(withReadingLinks) } }, facts),
+    /UNVERIFIED has no verified source/);
 });

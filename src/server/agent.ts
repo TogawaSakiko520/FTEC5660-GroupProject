@@ -3,8 +3,8 @@ import type { Evidence, Interpretation, Publisher, ReportFacts, ReportSeries, To
 import { macroGroups } from '../macro.ts';
 import { contextTopics, lookupOfficialContext, selectEvidence, type ReadOfficial, type Search } from './context.ts';
 import { OfficialCrawler } from './crawler.ts';
-import { chatDeepSeek, ModelUnavailable, type Chat, type ChatMessage, type ChatTool, type Choice } from './deepseek.ts';
-import { readingCatalog, researchInterpretation, researchSystem } from './research-output.ts';
+import { chatDeepSeek, deepSeekConfigured, ModelUnavailable, type Chat, type ChatMessage, type ChatTool, type Choice } from './deepseek.ts';
+import { readingCatalog, researchInterpretation, researchSystem, reviewAttribution } from './research-output.ts';
 import { skillIds, type ReportSkill } from './skills.ts';
 
 function tool(name: string, description: string, properties: object, required: string[]): ChatTool {
@@ -66,7 +66,6 @@ interface ResearchTask {
   pool: Evidence[];
   skill: ReportSkill;
   activity: ToolActivity[];
-  record?: (entry: ToolActivity) => void;
   archive?: (passages: ArchivePassage[]) => Promise<Evidence[]>;
   evidenceDelivery?: EvidenceDelivery;
 }
@@ -89,6 +88,8 @@ export class ResearchAgent {
     this.chat = options.chat ?? chatDeepSeek;
   }
 
+  get configured() { return Boolean(this.options.chat) || deepSeekConfigured(); }
+
   async write(task: ResearchTask): Promise<ResearchResult> {
     const start = performance.now();
     const signal = AbortSignal.timeout(65_000);
@@ -106,6 +107,7 @@ export class ResearchAgent {
     const visibleEvidence = new Set(initialEvidence.map(({ id }) => id));
     const pool = [...task.pool];
     const activity = [...task.activity];
+    const attemptStart = activity.length;
     const readings = readingCatalog(facts);
     const scope = { series: facts.series, month: facts.month, cutoff: facts.asOf! };
     const institution = facts.series === 'money' ? 'PBOC' : 'NBS';
@@ -115,7 +117,6 @@ export class ResearchAgent {
       const entry = { tool, request, result, month: scope.month, publisher: sources[0]?.publisher ?? publisher,
         sourceIds: [...new Set(sources.map(({ id }) => id))], newSourceIds, calledAt: new Date().toISOString() };
       activity.push(entry);
-      task.record?.(entry);
     };
     const expose = (evidence: Evidence[]) => {
       for (const entry of evidence) {
@@ -126,10 +127,12 @@ export class ResearchAgent {
     };
     const messages: ChatMessage[] = [researchSystem, { role: 'user', content: JSON.stringify({
       series: facts.series, month: facts.month, asOf: facts.asOf, skillId: task.skill.id,
-      ...(facts.series === 'macro' ? { missing: facts.missing } : {
+      ...(facts.series === 'macro' ? { missing: facts.missing,
+        writingFocus: 'Compare the main signals across groups. The table already lists the readings. Use reading placeholders for the few figures needed in the prose. Keep the outlook conditional and include an official explanation only when a passage identifies the driver directly.' } : {
         left: facts.left, right: facts.right, gap: facts.gap, change: facts.change, signal: facts.signal,
       }),
-      readings: readings.map(({ id, label, value, unit, basis, evidenceIds }) => ({ id, label, value, unit, basis, evidenceIds })),
+      readings: readings.map(({ id, label, value, unit, basis, periodStart, periodEnd, evidenceIds }) =>
+        ({ id, label, value, unit, basis, periodStart, periodEnd, evidenceIds })),
       evidence: initialEvidence.map(({ id, publisher, kind, excerpt }) => ({ id, publisher, kind, excerpt })),
       availablePassages: pool.map(({ id, kind, title, indicators }) => ({ id, kind, title, indicators })),
     }) }];
@@ -230,6 +233,7 @@ export class ResearchAgent {
           { role: 'system', content: 'Write only the attribution section of a macro report. Return JSON with findings and optional evidenceGap. '
             + 'Give one or two short findings, each about a single driver clearly described by the source. Use qualitative English without figures or rankings. '
             + 'For each finding return kind "official", text, one evidenceIds entry and sourceQuote copied verbatim from that source. '
+            + 'For a price flash, cover one producer-price driver and one consumer-price driver when both are documented. '
             + 'Use the supplied excerpts as data. If a cause cannot be established, state the gap.' },
           { role: 'user', content: JSON.stringify({ series: facts.series, month: facts.month, reason,
             evidence: originalPassages(originalContext) }) },
@@ -257,6 +261,8 @@ export class ResearchAgent {
             if (choice.message.content) messages.push({ role: 'assistant', content: choice.message.content });
             messages.push({ role: 'user', content: 'Repair the response once and return only the complete JSON. Aim for about 50 words per section and use at most three evidenceIds in each field. '
               + 'Use a short neutral assessment. Rewrite rejected attribution as a qualitative finding with an exact quote or a supported inference. '
+              + 'For a rejected figure, choose a suggested reading only if the indicator and period match your claim, and copy its placeholder without a unit. '
+              + 'Where no reading matches, remove the numerical claim and retain any supported qualitative point. '
               + reason });
             interpretation = researchInterpretation(await getChoice(), researchedFacts, true);
           }
@@ -266,8 +272,9 @@ export class ResearchAgent {
         }
       }
       const generationMs = Math.round(performance.now() - start);
+      interpretation = await reviewAttribution(interpretation, researchedFacts, this.chat, signal);
       return { facts, pool, activity, generationMs, interpretation: {
-        ...interpretation, activity, generationMs, skill: { id: skill.id, version: skill.version },
+        ...interpretation, activity: activity.slice(attemptStart), generationMs, skill: { id: skill.id, version: skill.version },
       } };
     } catch (error) {
       return { facts, pool, activity, generationMs: Math.round(performance.now() - start),

@@ -1,27 +1,31 @@
 import { StrictMode, useCallback, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Activity, ArrowUpRight, BookOpen, ChartNoAxesCombined, Check, CircleAlert, Clock3,
+  Activity, ArrowUpRight, BookOpen, ChartNoAxesCombined, Check, ChevronDown, ChevronUp, CircleAlert, Clock3,
   Database, Download, FileText, LayoutDashboard, Play, RefreshCw,
 } from 'lucide-react';
 import {
   analysisLead, dataVersionMessage, displayPublished, evidenceRevisionDate, formatSigned, interpretationParts, methodLabel, monthLabel, paragraphLimit,
-  publicationLabel, publisherNames,
+  livePublishers, publicationName, publisherNames,
   researchSections, seriesDefinitions, shiftMonth, signalLabels,
-  type CheckResult, type CollectionItem, type CollectionProgress, type Mode, type NoteDetail, type Paragraph, type ReleaseRow, type ReportSeries,
+  type CheckResult, type CollectionItem, type CollectionProgress, type CollectionReading, type Interpretation, type LivePublisher, type Mode, type NoteDetail,
+  type MonthRange, type Paragraph, type ReleaseRow, type ReplayResult, type ReportSeries, type SavedReplay, type SupportingQuote,
 } from '../domain.ts';
-import { chinaDate, macroTitle, monthlyRequired, type MacroView } from '../macro.ts';
+import { chinaDate, endOfMonth, macroBasis, macroIndicators, macroPeriodLabel, macroTitle, macroValueLabel,
+  monthlyRequired, type MacroView } from '../macro.ts';
 import { MacroReadings, MissingMacroReadings } from './macro.tsx';
 import { KeyReadings, PrintableReport, SpreadChart, TrendSources } from './report.tsx';
 import './styles.css';
 
 type Page = 'releases' | 'sources';
 type RecentReleases = {
-  rows: ReleaseRow[]; checks: CheckResult[]; checking: boolean; replayMonths: string[]; macroMonths: string[];
+  rows: ReleaseRow[]; checks: CheckResult[]; checking: boolean; replayMonths: string[]; macroMonths: string[]; monthlyReportMonths: string[];
   collectionProgress: CollectionProgress[]; analyzing: boolean;
+  demoSources?: LivePublisher[];
+  collectionRange?: MonthRange;
 };
 const emptyReleases: RecentReleases = {
-  rows: [], checks: [], checking: false, replayMonths: ['2026-10', '2026-09', '2026-08'], macroMonths: [],
+  rows: [], checks: [], checking: false, replayMonths: [], macroMonths: [], monthlyReportMonths: [],
   collectionProgress: [], analyzing: false,
 };
 const sourceLinks = {
@@ -31,8 +35,24 @@ const sourceLinks = {
   SAFE: 'https://www.safe.gov.cn/safe/whcb/index.html',
   CFETS: 'https://www.chinamoney.com.cn/english/bmkidxrud/',
   CHINABOND: 'https://yield.chinabond.com.cn/cbweb-pbc-web/pbc/more?locale=en_US',
-  TMA: 'https://www.tma.org.hk/',
 };
+const sourceCoverage: Record<LivePublisher, string> = {
+  NBS: 'Consumer and producer prices, PMI, retail sales, investment and trade',
+  PBOC: 'Money supply, aggregate financing and policy operations',
+  MOF: 'Government budget revenue and spending',
+  SAFE: 'Official foreign exchange reserves and commentary',
+  CFETS: 'Exchange rates, the RMB index, loan prime rates and repo rates',
+  CHINABOND: 'Government bond yield curves',
+};
+
+const reportDescriptions = {
+  prices: { category: 'Flash note · Inflation', purpose: 'See how producer and consumer inflation diverged and what costs and demand may explain.',
+    action: 'Open price flash' },
+  money: { category: 'Flash note · Money and credit', purpose: 'Read the M1–M2 gap alongside financing to understand how funding conditions are changing.',
+    action: 'Open money flash' },
+  macro: { category: 'Monthly synthesis', purpose: 'Connect activity, fiscal policy, exchange rates, credit, prices and interest rates across the month.',
+    action: 'Open monthly review' },
+} satisfies Record<ReportSeries, { category: string; purpose: string; action: string }>;
 
 async function api<T>(path: string, request: { method?: string; body?: unknown } = {}): Promise<T> {
   const result = await fetch(path, {
@@ -50,11 +70,11 @@ function statusOf(row: ReleaseRow) {
 }
 
 function reportStatus(approved: boolean, id: number | null, method?: NoteDetail['current']['interpretation']['method']) {
-  return approved ? 'Approved' : method === 'Data version' ? 'Data version' : id ? 'Research ready' : 'Waiting for data';
+  return approved ? 'Approved' : method === 'Data version' ? 'Verified data' : id ? 'Research ready' : 'Waiting for data';
 }
 
 function Status({ label }: { label: string }) {
-  const tone = ['Approved', 'Connected', 'Completed', 'Verified'].includes(label) ? 'success'
+  const tone = ['Approved', 'Connected', 'Completed', 'Verified', 'Archive loaded'].includes(label) ? 'success'
     : label === 'Fetch error' ? 'error'
       : ['Research ready', 'Retrying', 'Needs review', 'Partial success'].includes(label) ? 'review' : 'waiting';
   return <span className={'status ' + tone}><i />{label}</span>;
@@ -71,88 +91,230 @@ const collectionLabels: Record<CollectionItem['state'], string> = {
   'fetch-error': 'Fetch error', 'needs-review': 'Needs review',
 };
 
-function CollectionRows({ items }: { items: CollectionItem[] }) {
-  return <ul className="collection-items">{items.map((item) => <li key={item.month + item.indicator}>
-    <div><strong>{item.indicator}</strong> <span>{monthLabel(item.month)}</span> <Status label={collectionLabels[item.state]} /></div>
-    {item.reason && <p>{item.reason}</p>}
-  </li>)}</ul>;
+function CollectionRows({ items = [], readings = [] }: { items?: CollectionItem[]; readings?: CollectionReading[] }) {
+  const tracked = new Map(items.map((item) => [item.indicator + ':' + item.month, item]));
+  const collectedKeys = new Set<string>();
+  const collected = readings.map((reading) => {
+    const period = macroPeriodLabel(reading);
+    const key = reading.indicator + ':' + period;
+    collectedKeys.add(key);
+    return { ...reading, period, status: collectionLabels.verified, reason: tracked.get(key)?.reason };
+  });
+  const remaining = items.filter(({ indicator, month }) => !collectedKeys.has(indicator + ':' + month)).map((item) => ({
+    ...item, period: item.month, periodEnd: endOfMonth(item.month),
+    status: item.previouslySaved ? 'Previously saved' : collectionLabels[item.state],
+  }));
+  const rows = [...collected, ...remaining].sort((a, b) => b.periodEnd.localeCompare(a.periodEnd) || a.indicator.localeCompare(b.indicator));
+  if (!rows.length) return null;
+  return <div className="table-scroll collection-table"><table aria-label="Indicator results">
+    <thead><tr><th scope="col">Indicator</th><th scope="col">Value</th><th scope="col">Reference period</th><th scope="col">Status</th></tr></thead>
+    <tbody>{rows.map(({ indicator, value, period, url, status, reason }) => {
+      const label = macroIndicators[indicator][0];
+      const { unit, basis } = macroBasis(indicator);
+      return <tr key={[indicator, period, value].join(':')}>
+        <td>{url ? <a href={url} target="_blank" rel="noreferrer">{label}</a> : label}</td>
+        <td>{value === undefined ? '—' : macroValueLabel({ value, unit })}</td>
+        <td>{period}<small>{basis}</small></td>
+        <td><Status label={status} />{reason && <small>{reason}</small>}</td>
+      </tr>;
+    })}</tbody>
+  </table></div>;
 }
 
-function SourceHealth({ checks, progress }: { checks: CheckResult[]; progress: CollectionProgress[] }) {
+function HeadlineReadings({ publisher, check, current, archive }: {
+  publisher: LivePublisher; check?: CheckResult; current?: CollectionProgress; archive: boolean;
+}) {
+  if (publisher !== 'NBS' && publisher !== 'PBOC') return null;
+  const indicators = publisher === 'NBS' ? ['CPI', 'PPI'] as const : ['M1', 'M2'] as const;
+  const collection = check?.collection;
+  const items = current?.items ?? collection?.items ?? [];
+  const older = current ? collection?.readings : collection?.lastVerified?.readings;
+  return <div className="headline-source-readings" aria-label="Core readings">
+    {indicators.map((indicator) => {
+      const status = items.filter((item) => item.indicator === indicator).sort((a, b) => b.month.localeCompare(a.month))[0];
+      const readings = (current ? [] : collection?.readings ?? []).filter((reading) => reading.indicator === indicator)
+        .sort((a, b) => b.periodEnd.localeCompare(a.periodEnd));
+      const matching = readings.find((reading) => reading.periodEnd.slice(0, 7) === status?.month);
+      const latest = readings[0];
+      const primary = status && (!latest || status.month >= latest.periodEnd.slice(0, 7)) ? status : undefined;
+      const currentReading = primary ? matching : latest;
+      const value = primary?.value ?? currentReading?.value;
+      const period = primary?.month ?? currentReading?.periodEnd.slice(0, 7);
+      const former = value === undefined ? [...readings, ...(older ?? []).filter((reading) => reading.indicator === indicator)]
+        .sort((a, b) => b.periodEnd.localeCompare(a.periodEnd))[0] : undefined;
+      const savedItem = primary?.savedReading ? primary : value === undefined
+        ? items.filter((item) => item.indicator === indicator && item.savedReading).sort((a, b) => b.month.localeCompare(a.month))[0]
+        : undefined;
+      const saved = savedItem?.savedReading;
+      const badge = primary?.previouslySaved ? 'Previously saved' : primary ? collectionLabels[primary.state]
+        : value !== undefined ? collectionLabels.verified : archive ? 'Not in this archive' : current ? 'Checking' : 'Awaiting data';
+      return <section key={indicator}>
+        <strong>{indicator}</strong>
+        <span>{value === undefined ? '—' : macroValueLabel({ value, unit: '%' })}{period && <small>{monthLabel(period)}</small>}</span>
+        <Status label={badge} />
+        {saved && savedItem ? <small className="headline-previous"><a href={saved.url} target="_blank" rel="noreferrer">Last verified</a>
+          {value === undefined && (' ' + monthLabel(savedItem.month) + ' · ' + macroValueLabel({ value: saved.value, unit: '%' }))}
+          <span>{displayPublished(saved.verifiedAt)}</span></small>
+          : former && <small className="headline-previous">Last verified {monthLabel(former.periodEnd.slice(0, 7))}
+            {' · '}{macroValueLabel({ value: former.value, unit: '%' })}</small>}
+      </section>;
+    })}
+  </div>;
+}
+
+function SourceHealth({ checks, progress, demoSources, analyzing, range, archive = false }: {
+  checks: CheckResult[]; progress: CollectionProgress[]; demoSources?: LivePublisher[]; analyzing: boolean; archive?: boolean; range?: MonthRange;
+}) {
   return <section className="panel source-panel">
-    <div className="panel-header"><div><h2>Official sources</h2><p>Last check and processing status</p></div></div>
-    {(['NBS', 'PBOC', 'MOF', 'SAFE', 'CFETS', 'CHINABOND', 'TMA'] as const).map((publisher) => {
+    <div className="panel-header"><div><h2>{archive ? 'Official archives' : 'Official sources'}</h2><p>{archive
+      ? 'Official readings saved for the selected month.' : demoSources
+      ? 'October price flash demonstration. The participating source lists its website and archived inputs below.'
+      : 'See what each publisher provides and what the latest collection check found.'}</p>
+      {range && <p role="status">Checking {monthLabel(range.from)} to {monthLabel(range.to)}</p>}
+      {analyzing && <p role="status">Collection complete. Report analysis is running.</p>}</div></div>
+    {livePublishers.map((publisher) => {
+      const outsideDemo = demoSources && !demoSources.includes(publisher);
       const check = checks.find((item) => item.publisher === publisher);
       const current = progress.find((item) => item.publisher === publisher);
-      const previous = check?.collection?.items;
-      const items = current ? current.items : previous;
-      const state = check?.collection?.state;
+      const previous = check?.collection;
+      const state = previous?.state;
       return <div className="source-row" key={publisher}>
         <div className="source-url">
           <a href={sourceLinks[publisher]} target="_blank" rel="noreferrer">{publisherNames[publisher]} <ArrowUpRight size={15} /></a>
-          <Status label={current ? current.phase === 'saving' ? 'Saving results' : 'Checking'
+          <Status label={archive ? previous?.readings?.length ? 'Archive loaded' : 'No archived readings'
+            : outsideDemo ? 'Outside this demo' : current ? current.phase === 'saving' ? 'Saving results' : 'Checking'
             : state === 'failed' ? 'Fetch error' : state === 'partial' ? 'Partial success' : state === 'complete' ? 'Completed'
-              : !check ? publisher === 'TMA' ? 'Feed unavailable' : 'Not checked'
-                : check.errors.length ? 'Needs attention' : 'Connected'} />
+              : !check ? 'Awaiting first check' : check.errors.length ? 'Needs attention' : 'Completed'} />
         </div>
-        {check && <p>{check.articles} relevant releases read · {displayPublished(check.checkedAt)}</p>}
-        {!!items?.length && <CollectionRows items={items} />}
-        {current && !!previous?.length && <details>
-          <summary>Previous reading results</summary><CollectionRows items={previous} />
-        </details>}
-        {!!check?.errors.length && <details><summary>{check.errors.length} source issue{check.errors.length > 1 ? 's' : ''}</summary>
-          <ul>{check.errors.map((error, index) => <li key={index}>{error}</li>)}</ul>
-        </details>}
-        {!!check?.activity?.length && <details open className="agent-activity"><summary>Agent tool activity</summary>
-          <ul>{check.activity.map((entry, index) => <li key={index}>
-            <code>{entry.tool}</code> · {monthLabel(entry.month)} · {displayPublished(entry.calledAt)}
-            <div>{entry.request} · {entry.result}{entry.sourceIds.length ? ' [' + entry.sourceIds.join(', ') + ']' : ''}</div>
-          </li>)}</ul>
-        </details>}
+        <p>{sourceCoverage[publisher]}</p>
+        {!outsideDemo && <>
+          <HeadlineReadings publisher={publisher} check={check} current={current} archive={archive} />
+          {current && <p>Current check started {displayPublished(current.startedAt)}</p>}
+          {check && <p>{archive ? 'Latest archived reading saved ' : (current ? 'Previous' : 'Latest') + ' check started '}{displayPublished(check.checkedAt)}
+            {' · '}{check.articles} relevant {check.articles === 1 ? 'release' : 'releases'} read</p>}
+          {!archive && check?.range && <p>Checked {monthLabel(check.range.from)} to {monthLabel(check.range.to)}</p>}
+          {(current || check) && <details className="collection-details">
+            <summary>{current ? 'Current indicator results' : previous?.readings
+              ? 'Collected readings (' + previous.readings.length + ')' : 'Indicator results'}</summary>
+            {current ? <>
+              <CollectionRows items={current.items} />
+              <p>Readings from the full check will appear once collection finishes.</p>
+            </> : <>
+              <CollectionRows items={previous?.items} readings={previous?.readings} />
+              {!previous?.readings && <p>Run a new check to capture indicator values.</p>}
+              {previous?.readings?.length === 0 && <p>No readings were collected in this check.</p>}
+            </>}
+          </details>}
+          {current && (!!previous?.items.length || !!previous?.readings?.length) && <details className="collection-details">
+            <summary>Previous check results</summary><CollectionRows items={previous?.items} readings={previous?.readings} />
+          </details>}
+          {!!check?.errors.length && <details><summary>{check.errors.length} source issue{check.errors.length > 1 ? 's' : ''}</summary>
+            <ul>{check.errors.map((error, index) => <li key={index}>{error}</li>)}</ul>
+          </details>}
+          {!current && !!check?.errors.length && previous?.lastVerified && <details className="collection-details">
+            <summary>Previous verified readings</summary><p>Checked {displayPublished(previous.lastVerified.checkedAt)}</p>
+            <CollectionRows readings={previous.lastVerified.readings} />
+          </details>}
+          {!!check?.collection?.inputs?.length && <details open><summary>Demonstration inputs</summary>
+            <ul>{check.collection.inputs.map(({ label, url, origin, reason }) => <li key={url}>
+              <a href={url} target="_blank" rel="noreferrer">{label}</a>
+              {' · '}{origin === 'website' ? 'Official website' : 'Official archive'}{reason && (' · ' + reason)}
+            </li>)}</ul></details>}
+        </>}
       </div>;
     })}
   </section>;
 }
 
-function MacroMonitor({ mode, replayMonth, recent, openNote }: {
-  mode: Mode; replayMonth: string; recent: RecentReleases; openNote: (id: number) => void;
-}) {
-  const [monthOverride, setMonthOverride] = useState('');
-  const [snapshot, setSnapshot] = useState<MacroView>();
-  const [error, setError] = useState('');
-  const fallback = shiftMonth(chinaDate(new Date()).slice(0, 7), -1);
-  const defaultMonth = mode === 'replay' ? replayMonth : recent.rows[0]?.month ?? recent.macroMonths[0] ?? fallback;
-  const months = [...new Set([defaultMonth, ...recent.rows.map(({ month }) => month), ...recent.macroMonths])].sort().reverse();
-  const month = months.includes(monthOverride) ? monthOverride : defaultMonth;
-  const current = snapshot?.month === month ? snapshot : undefined;
-  useEffect(() => {
-    let active = true;
-    setError('');
-    void api<MacroView>('/api/macro?mode=' + mode + '&month=' + month)
-      .then((result) => { if (active) setSnapshot(result); })
-      .catch((failure) => { if (active) setError(failure.message); });
-    return () => { active = false; };
-  }, [mode, month, recent]);
+const researchToolNames: Partial<Record<NonNullable<Interpretation['activity']>[number]['tool'], string>> = {
+  load_skill: 'Load report Skill',
+  get_readings: 'Read verified data',
+  search_evidence: 'Search archived evidence',
+  lookup_official_context: 'Check official context',
+  get_context: 'Read context',
+};
 
+function ResearchActivity({ interpretation }: { interpretation: Interpretation }) {
+  const activity = (interpretation.activity ?? []).filter(({ tool }) => researchToolNames[tool]);
+  const review = interpretation.attributionReview;
+  if (!activity.length && !review) return null;
+  return <details className="research-activity">
+    <summary>Research activity</summary>
+    <p>Steps recorded while preparing this report version.</p>
+    <ol>{activity.map((entry, index) => <li key={index}>
+      <strong>{researchToolNames[entry.tool]}</strong> <code>{entry.tool}</code>
+      <div>{entry.request} · {entry.result}</div>
+      {!!entry.sourceIds.length && <div>Sources returned: {entry.sourceIds.join(', ')}</div>}
+      <small>Recorded at {displayPublished(entry.calledAt)}</small>
+    </li>)}
+    {review && <li><strong>Independent citation review</strong>
+      <div>{review.status === 'completed' ? review.retained + ' of ' + review.checked + ' official explanations retained'
+        + (review.narrowed ? ' (' + review.narrowed + ' narrowed)' : '') : 'Review unavailable'}
+        {' · '}{(review.elapsedMs / 1_000).toFixed(2)} s</div>
+      <small>Recorded at {displayPublished(review.recordedAt)}</small>
+    </li>}</ol>
+  </details>;
+}
+
+function MacroMonitor({ current, error }: { current?: MacroView; error?: string }) {
   return <section className="panel macro-monitor">
     <div className="panel-header">
       <div><h2>Macro indicators</h2><p>{current
         ? (monthlyRequired.length - current.missing.length) + ' of ' + monthlyRequired.length + ' required readings available'
         : 'Track published readings by reference month'}</p></div>
-      <select aria-label="Macro reference month" value={month} onChange={(event) => setMonthOverride(event.target.value)}>
-        {months.map((value) => <option key={value} value={value}>{monthLabel(value)}</option>)}
-      </select>
     </div>
     {error && <p className="notice" role="alert">{error}</p>}
     {current && <div className="macro-content">
-      <div className="macro-review-link">
-        <div><strong>{macroTitle}</strong> <Status label={reportStatus(current.approved, current.noteId, current.method)} /></div>
-        {current.noteId && <button className="button secondary compact" onClick={() => openNote(current.noteId!)}>Open monthly review</button>}
-      </div>
       <MissingMacroReadings indicators={current.missing} />
       <MacroReadings readings={current.groups.flatMap(({ readings }) => readings)} />
     </div>}
   </section>;
+}
+
+function MonthPicker({ label, month, months, onMonth }: { label: string; month: string; months: string[]; onMonth: (month: string) => void }) {
+  const index = months.indexOf(month);
+  return <div className="replay-month-picker">
+    <select aria-label={label} value={month} onChange={(event) => onMonth(event.target.value)}>
+      {months.map((value) => <option key={value} value={value}>{monthLabel(value)}</option>)}
+    </select>
+    <div className="month-arrows">
+      <button type="button" className="button secondary compact" aria-label="Newer month" title="Newer month"
+        disabled={index <= 0} onClick={() => onMonth(months[index - 1])}><ChevronUp size={16} /></button>
+      <button type="button" className="button secondary compact" aria-label="Older month" title="Older month"
+        disabled={index < 0 || index >= months.length - 1} onClick={() => onMonth(months[index + 1])}><ChevronDown size={16} /></button>
+    </div>
+  </div>;
+}
+
+function ReportOverview({ mode, month, rows, macro, ready, openNote }: {
+  mode: Mode; month: string; rows: ReleaseRow[]; macro?: MacroView; ready: boolean; openNote: (id: number) => void;
+}) {
+  return <div className="report-grid">
+    {(['prices', 'money', 'macro'] as const).map((series) => {
+      const monthly = series === 'macro';
+      const row = rows.find((entry) => entry.month === month && entry.series === series);
+      const note = monthly ? macro : row;
+      const { category, purpose, action } = reportDescriptions[series];
+      const status = monthly && !macro && ready ? 'Loading coverage' : ready
+        ? monthly && mode === 'replay' && !macro?.noteId ? 'No monthly review in this archive'
+          : reportStatus(Boolean(note?.approved), note?.noteId ?? null, note?.method) : 'Loading archive';
+      return <section className={'summary-card report-card' + (monthly ? ' monthly-report-card' : '')} key={series}>
+        <div className="summary-top"><SeriesIcon series={series} /><Status label={status} /></div>
+        <p className="report-category">{category}</p>
+        <h2>{monthly ? macroTitle : seriesDefinitions[series].title}</h2>
+        <p className="report-purpose">{purpose}</p>
+        {monthly ? <p className="report-metric">{macro
+          ? <><strong>{monthlyRequired.length - macro.missing.length} of {monthlyRequired.length}</strong> required readings</>
+          : 'Coverage appears when the readings load.'}</p>
+          : <p className="report-metric"><span>{seriesDefinitions[series].formula}</span>{row?.gap != null
+            && <strong>{formatSigned(row.gap)} pp</strong>}</p>}
+        <div className="report-card-footer">
+          {note?.noteId && <button type="button" className={'button compact ' + (monthly ? 'primary' : 'secondary')}
+            onClick={() => openNote(note.noteId!)}>{action}</button>}
+        </div>
+      </section>;
+    })}
+  </div>;
 }
 
 function Review({ note, setNote, onBack, onChange }: {
@@ -164,14 +326,40 @@ function Review({ note, setNote, onBack, onChange }: {
   const [paragraphs, setParagraphs] = useState<Paragraph[]>(interpretation.paragraphs);
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
-  const [selectedSource, setSelectedSource] = useState(facts.evidence[0].id);
+  const [selection, setSelection] = useState<{ id?: string; quote?: SupportingQuote }>({ id: facts.evidence[0]?.id });
+  const quoteView = useRef<HTMLElement>(null);
+  const setSelectedSource = (id: string) => setSelection({ id });
+  const evidencePanel = useRef<HTMLElement>(null);
+  const showReadingSource = (id: string) => {
+    setSelectedSource(id);
+    evidencePanel.current?.scrollIntoView({ block: 'nearest' });
+  };
   const [exporting, setExporting] = useState('');
   const [editing, setEditing] = useState(false);
-  const source = facts.evidence.find((item) => item.id === selectedSource) ?? facts.evidence[0];
-  const revised = evidenceRevisionDate(source);
+  const [historyLimit, setHistoryLimit] = useState(3);
+  const source = facts.evidence.find((item) => item.id === selection.id) ?? facts.evidence[0];
+  const quotePosition = selection.quote;
+  const supportingQuote = source && quotePosition?.evidenceId === source.id && quotePosition.start >= 0
+    && quotePosition.end <= source.excerpt.length && quotePosition.start < quotePosition.end
+    ? source.excerpt.slice(quotePosition.start, quotePosition.end) : undefined;
+  const excerptLanguage = source && /\p{Script=Han}/u.test(source.excerpt) ? 'zh-CN' : 'en';
+  const revised = source && evidenceRevisionDate(source);
   const currentVersion = note.history[0].id === current.id;
   const canEdit = !current.approvedAt && currentVersion;
   const dirty = JSON.stringify(paragraphs) !== JSON.stringify(interpretation.paragraphs);
+  useEffect(() => {
+    if (selection.quote) quoteView.current?.scrollIntoView({ block: 'nearest' });
+  }, [selection]);
+
+  useEffect(() => {
+    if (!dataOnly || !current.analysisState || current.analysisState === 'unavailable') return;
+    let active = true;
+    const timer = setInterval(() => {
+      void api<NoteDetail>('/api/notes/' + note.id + '?versionId=' + current.id)
+        .then((next) => { if (active) setNote(next); }).catch(() => {});
+    }, 6_000);
+    return () => { active = false; clearInterval(timer); };
+  }, [note.id, current.id, current.analysisState, dataOnly, setNote]);
 
   async function openVersion(id: number) {
     try {
@@ -216,16 +404,14 @@ function Review({ note, setNote, onBack, onChange }: {
     <header className="page-title review-title">
       <div><div className="caption"><SeriesIcon series={note.series} /> {monthLabel(note.month)}</div>
         <h1>{facts.series === 'macro' ? macroTitle : seriesDefinitions[facts.series].title}</h1>
+        <p className="report-category">{reportDescriptions[note.series].category}</p>
+        <p><strong>{publicationName(note.mode, interpretation.method, current.publicationReason)}</strong>
+          {' · '}{displayPublished(current.createdAt)}</p>
         {facts.asOf && <p>{facts.series === 'macro' ? 'Evidence' : 'Context'} available through {displayPublished(facts.asOf)}</p>}</div>
       <div className="research-actions">
         <div className="action-row">
-          <select aria-label="Note version" value={current.id} onChange={(event) => void openVersion(Number(event.target.value))}>
-            {note.history.map((version) => <option key={version.id} value={version.id}>{[
-              'Version ' + version.number, publicationLabel(version.publicationReason),
-              version.method === 'Data version' ? 'Data version' : '', version.approvedAt ? 'Approved' : '',
-            ].filter(Boolean).join(' · ')}</option>)}
-          </select>
-          <Status label={current.approvedAt ? 'Approved' : currentVersion ? reportStatus(false, note.id, interpretation.method) : 'Superseded'} />
+          {!currentVersion && <Status label="Earlier publication" />}
+          {current.approvedAt && <Status label="Approved" />}
         </div>
         <div className="action-row">
           <button className="button primary" disabled={!!exporting} onClick={() => void download('markdown')}>
@@ -246,15 +432,16 @@ function Review({ note, setNote, onBack, onChange }: {
           {facts.signal && <p className="rule-signal" title={facts.signal.summary}>
             <strong>Rule signal</strong> · {signalLabels[facts.signal.code]}
           </p>}
-          <div className="graph-section"><h3>Six-month spread</h3><SpreadChart facts={facts} />
-            <details className="trend-details"><summary>Trend data and sources</summary><TrendSources facts={facts} /></details>
-          </div>
         </>}
-        <div className="interpretation">
+        {dataOnly ? <section className="analysis-status">
+          <h2>Analysis status</h2>
+          <p>{dataVersionMessage(current)}</p>
+          {current.analysisVersionId && <button className="text-button" type="button"
+            onClick={() => void openVersion(current.analysisVersionId!)}>View analysis for these readings</button>}
+        </section> : <div className="interpretation">
           <div className="interpretation-title"><h2>Interpretation</h2>
             <span className="method" title={interpretation.fallbackReason}>{methodLabel(interpretation.method)}
               {interpretation.generationMs !== undefined && ' · ' + (interpretation.generationMs / 1000).toFixed(2) + ' s'}</span></div>
-          {dataOnly && <p>{dataVersionMessage(current.analysisState)}</p>}
           {paragraphs.map((paragraph, index) => <div className="paragraph" key={index}>
             {interpretation.format === 'research' && <h3>{researchSections[index]}</h3>}
             {facts.series !== 'macro' && interpretation.format === 'research' && !interpretation.skill && index === 0
@@ -263,11 +450,39 @@ function Review({ note, setNote, onBack, onChange }: {
               onChange={(event) => setParagraphs((all) => all.map((entry, position) => position === index ? { ...entry, text: event.target.value } : entry))} />
               : interpretationParts(interpretation, index).map((part, partIndex) => <div key={partIndex}>
                 <p>{part.text}</p>
-                <div className="evidence-tags">{part.evidenceIds.map((id) => (
-                  <button key={id} onClick={() => setSelectedSource(id)}>{id}</button>
-                ))}</div>
+                <div className="evidence-tags">{part.supportingQuote
+                  ? <button type="button" aria-controls="source-evidence" aria-pressed={quotePosition === part.supportingQuote}
+                    onClick={() => setSelection({ id: part.supportingQuote!.evidenceId, quote: part.supportingQuote })}>
+                    View supporting quote</button>
+                  : part.evidenceIds.map((id) => <button key={id} onClick={() => setSelectedSource(id)}>{id}</button>)}</div>
               </div>)}
           </div>)}
+        </div>}
+        {facts.series !== 'macro' && <section className="graph-section"><h2>Six-month spread</h2><SpreadChart facts={facts} />
+          <details className="trend-details"><summary>Trend data and sources</summary><TrendSources facts={facts} /></details>
+        </section>}
+        {facts.series === 'macro' ? <section className="review-macro">
+          <h2>Monthly indicators</h2><MissingMacroReadings indicators={facts.missing} />
+          <MacroReadings readings={facts.readings} onEvidence={showReadingSource} />
+        </section> : !!facts.macroReadings?.length && <details className="review-macro">
+          <summary>Supporting macro indicators</summary><MacroReadings readings={facts.macroReadings} onEvidence={showReadingSource} />
+        </details>}
+        <section className="report-tools">
+          <ResearchActivity interpretation={interpretation} />
+          {note.history.length > 1 && <details className="publication-history">
+            <summary>Publication history</summary>
+            <ul>{note.history.slice(0, historyLimit).map((version) => <li key={version.id}>
+              <button type="button" className="text-button" disabled={version.id === current.id} onClick={() => void openVersion(version.id)}>
+                {publicationName(note.mode, version.method, version.publicationReason)}
+              </button>
+              {' · '}{displayPublished(version.createdAt)}{version.approvedAt && ' · Approved'}
+              {version.summary && <div>{version.summary}</div>}
+            </li>)}</ul>
+            {historyLimit < note.history.length && <button type="button" className="text-button"
+              onClick={() => setHistoryLimit(historyLimit + 3)}>Show earlier publications</button>}
+          </details>}
+          {canEdit && <details className="review-controls" open={editing || undefined}>
+          <summary>Review actions</summary>
           <div className="action-row review-actions">
             {canEdit && (editing ? <>
               <button className="button primary" disabled={!dirty || saving} onClick={() => void update(false)}>Save changes</button>
@@ -279,17 +494,12 @@ function Review({ note, setNote, onBack, onChange }: {
             </>)}
           </div>
           {dirty && <p className="muted">Downloads use the saved version.</p>}
-        </div>
-        {facts.series === 'macro' ? <section className="review-macro">
-          <h2>Monthly indicators</h2><MissingMacroReadings indicators={facts.missing} />
-          <MacroReadings readings={facts.readings} onEvidence={setSelectedSource} />
-        </section> : !!facts.macroReadings?.length && <section className="review-macro">
-          <h2>Supporting macro indicators</h2><MacroReadings readings={facts.macroReadings} onEvidence={setSelectedSource} />
-        </section>}
+          </details>}
+        </section>
       </section>
-      <aside className="panel evidence-panel">
+      <aside className="panel evidence-panel" id="source-evidence" ref={evidencePanel}>
         <div className="panel-header"><div><h2>Source evidence</h2><p>Time-scoped evidence retrieval · original excerpts</p></div><BookOpen size={19} /></div>
-        <div className="evidence-tabs">
+        {source ? <><div className="evidence-tabs">
           {facts.evidence.map(({ id }) => <button key={id} aria-pressed={source.id === id} onClick={() => setSelectedSource(id)}>{id}</button>)}
         </div>
         <div className="evidence-body">
@@ -298,9 +508,16 @@ function Review({ note, setNote, onBack, onChange }: {
           {revised && <p className="muted">Revision confirmed {revised}</p>}
           <p className="evidence-locator">{source.locator}</p>
           {source.summary && <p className="evidence-locator">{source.summary}</p>}
-          <blockquote lang={/\p{Script=Han}/u.test(source.excerpt) ? 'zh-CN' : 'en'}>{source.excerpt}</blockquote>
+          {supportingQuote && <section className="supporting-quote" ref={quoteView} aria-live="polite">
+            <h4>Supporting quote</h4>
+            <blockquote lang={excerptLanguage}>{supportingQuote}</blockquote>
+          </section>}
+          {supportingQuote && <h4>Full source passage</h4>}
+          <blockquote lang={excerptLanguage}>{supportingQuote && quotePosition ? <>
+            {source.excerpt.slice(0, quotePosition.start)}<mark>{supportingQuote}</mark>{source.excerpt.slice(quotePosition.end)}
+          </> : source.excerpt}</blockquote>
           <a className="source-original" href={source.url} target="_blank" rel="noreferrer">Open official release <ArrowUpRight size={16} /></a>
-        </div>
+        </div></> : <p className="evidence-body muted">No archived excerpts are available for this publication.</p>}
         {!!interpretation.figureChecks?.some(({ status }) => status !== 'located') && <details open className="figure-checks">
           <summary>Figure checks</summary>
           <ul>{interpretation.figureChecks.filter(({ status }) => status !== 'located').map((entry, index) => <li key={index}>
@@ -316,6 +533,12 @@ function Review({ note, setNote, onBack, onChange }: {
   </>;
 }
 
+interface ReplayLoad {
+  data?: SavedReplay;
+  loading?: boolean;
+  error?: string;
+}
+
 function App() {
   const [mode, setMode] = useState<Mode>('live');
   const activeMode = useRef(mode);
@@ -324,7 +547,25 @@ function App() {
   const [note, setNote] = useState<NoteDetail | null>(null);
   const [pending, setPending] = useState('');
   const [message, setMessage] = useState('');
-  const [replayMonth, setReplayMonth] = useState('2026-10');
+  const [replayChoice, setReplayChoice] = useState('');
+  const [liveChoice, setLiveChoice] = useState('');
+  const [replays, setReplays] = useState<Record<string, ReplayLoad>>({});
+  const replayLoads = useRef(new Set<string>());
+  const noteNavigation = useRef(0);
+  const [coverage, setCoverage] = useState<{ key: string; snapshot?: MacroView; error?: string }>();
+  const replayMonth = recent.replayMonths.includes(replayChoice) ? replayChoice : recent.replayMonths[0] ?? '';
+  const selectedReplay = replays[replayMonth];
+  const rows = mode === 'live' ? recent.rows : (selectedReplay?.data?.rows ?? []).map((row) =>
+    row.noteId ? recent.rows.find(({ noteId }) => noteId === row.noteId) ?? row : row);
+  const publishedMonths = [...recent.monthlyReportMonths, ...recent.rows.filter(({ noteId }) => noteId).map(({ month }) => month)].sort().reverse();
+  const liveDefault = publishedMonths[0] ?? recent.rows[0]?.month ?? recent.macroMonths[0] ?? shiftMonth(chinaDate(new Date()).slice(0, 7), -1);
+  const liveMonths = [...new Set([liveDefault, ...recent.monthlyReportMonths, ...recent.macroMonths, ...recent.rows.map(({ month }) => month)])]
+    .sort().reverse();
+  const reportMonth = mode === 'replay' ? replayMonth : liveMonths.includes(liveChoice) ? liveChoice : liveDefault;
+  const replayData = selectedReplay?.data;
+  const ready = mode === 'live' || Boolean(replayData?.loaded);
+  const coverageKey = mode + ':' + reportMonth;
+  const currentCoverage = coverage?.key === coverageKey ? coverage : undefined;
   const watchingCheck = pending === 'check' || recent.checking;
 
   const load = useCallback(async () => {
@@ -335,12 +576,49 @@ function App() {
   useEffect(() => {
     const refresh = () => void load().catch((error) => setMessage(error.message));
     refresh();
+    if (mode === 'replay') return;
     const refreshTimer = setInterval(refresh, watchingCheck ? 1_000 : 6_000);
     return () => clearInterval(refreshTimer);
-  }, [load, watchingCheck]);
+  }, [load, mode, watchingCheck]);
+
+  const loadReplayMonth = useCallback(async (month: string, force = false) => {
+    if (!month || replayLoads.current.has(month)) return;
+    replayLoads.current.add(month);
+    setReplays((saved) => ({ ...saved, [month]: { data: saved[month]?.data, loading: true } }));
+    try {
+      const path = '/api/replays?month=' + month;
+      let saved = force ? undefined : await api<SavedReplay>(path);
+      if (!saved?.loaded) {
+        await api<ReplayResult>('/api/replays', { method: 'POST', body: { month } });
+        saved = await api<SavedReplay>(path);
+      }
+      if (!saved.loaded) throw new Error('The archive did not produce all of its expected flash reports.');
+      if (activeMode.current === 'replay') {
+        const savedRows = saved.rows;
+        setRecent((current) => ({ ...current, rows: [...current.rows.filter((row) => row.month !== month), ...savedRows] }));
+      }
+      setReplays((byMonth) => ({ ...byMonth, [month]: { data: saved } }));
+    } catch (error) {
+      setReplays((saved) => ({ ...saved, [month]: { data: saved[month]?.data, error: (error as Error).message } }));
+    } finally { replayLoads.current.delete(month); }
+  }, []);
+
+  useEffect(() => {
+    if (mode === 'replay' && replayMonth && !selectedReplay) void loadReplayMonth(replayMonth);
+  }, [mode, replayMonth, selectedReplay, loadReplayMonth]);
+
+  useEffect(() => {
+    if (page !== 'releases' || !reportMonth || !ready) return;
+    let active = true;
+    void api<MacroView>('/api/macro?mode=' + mode + '&month=' + reportMonth)
+      .then((snapshot) => { if (active) setCoverage({ key: coverageKey, snapshot }); })
+      .catch((failure) => { if (active) setCoverage({ key: coverageKey, error: failure.message }); });
+    return () => { active = false; };
+  }, [page, mode, reportMonth, ready, coverageKey, recent, replayData]);
 
   function changeMode(next: Mode) {
     if (next !== mode) {
+      noteNavigation.current++;
       activeMode.current = next;
       setMode(next);
       setRecent(emptyReleases);
@@ -359,21 +637,17 @@ function App() {
     finally { setPending(''); }
   }
 
-  async function runReplay(event: { preventDefault(): void }, step: 'cpi-only' | 'complete') {
-    event.preventDefault();
-    setPending(step);
-    setMessage('');
-    try {
-      await api('/api/replays', { method: 'POST', body: { month: replayMonth, step } });
-      await load();
-    } catch (error) { setMessage((error as Error).message); }
-    finally { setPending(''); }
+  function chooseReplayMonth(month: string) {
+    noteNavigation.current++;
+    setReplayChoice(month);
   }
 
   async function openNote(id: number) {
+    const navigation = ++noteNavigation.current;
     try {
-      setNote(await api<NoteDetail>('/api/notes/' + id));
-    } catch (error) { setMessage((error as Error).message); }
+      const detail = await api<NoteDetail>('/api/notes/' + id);
+      if (navigation === noteNavigation.current) setNote(detail);
+    } catch (error) { if (navigation === noteNavigation.current) setMessage((error as Error).message); }
   }
 
   const checking = pending === 'check' || recent.checking;
@@ -382,7 +656,7 @@ function App() {
       <div className="brand"><span className="brand-icon"><Activity size={24} /></span><div>Macro Flash <span>CHINA RESEARCH</span></div></div>
       <nav aria-label="Main navigation">
         <button aria-current={page === 'releases' ? 'page' : undefined} onClick={() => { setPage('releases'); setNote(null); }}><LayoutDashboard size={18} /> Release monitor</button>
-        <button aria-current={page === 'sources' ? 'page' : undefined} onClick={() => { setPage('sources'); setNote(null); changeMode('live'); }}><Database size={18} /> Source status</button>
+        <button aria-current={page === 'sources' ? 'page' : undefined} onClick={() => { setPage('sources'); setNote(null); }}><Database size={18} /> Source status</button>
       </nav>
       <div className="sidebar-footer"><span className="local-dot" /> Local workspace</div>
     </aside>
@@ -396,59 +670,61 @@ function App() {
             <div><h1>{page === 'releases' ? 'Release monitor' : 'Source status'}</h1>
               <p>{page === 'releases'
                 ? 'Track China macro releases and download English research packages.'
-                : 'Review the latest connection and parsing results for each publisher.'}</p></div>
+                : 'Track official data collection by publisher.'}</p></div>
             {mode === 'live' && <button className="button primary" disabled={checking} onClick={() => void runCheck()}>
-              <RefreshCw className={checking ? 'spin' : ''} size={16} /> {recent.analyzing ? 'Generating analysis…' : checking ? 'Checking sources…' : 'Check now'}
+              <RefreshCw className={checking && !recent.analyzing ? 'spin' : ''} size={16} /> {recent.analyzing
+                ? page === 'sources' ? 'Collection complete' : 'Generating analysis…' : checking ? 'Checking sources…' : 'Check now'}
             </button>}
           </header>
           {message && <div className="notice" role="alert"><CircleAlert size={18} /> {message}</div>}
-          {page === 'sources' ? <SourceHealth checks={recent.checks} progress={recent.collectionProgress} />
-            : <>
-              <div className="workspace-toolbar">
+          <div className="workspace-toolbar">
                 <div className="segmented" aria-label="Data mode">
                   <button aria-pressed={mode === 'live'} onClick={() => changeMode('live')}><span className="mode-dot" /> Live releases</button>
                   <button aria-pressed={mode === 'replay'} onClick={() => changeMode('replay')}><Play size={14} /> Historical replay</button>
                 </div>
-                {mode === 'replay' ? <form className="replay-actions" onSubmit={(event) => void runReplay(event, 'complete')}>
-                  <select aria-label="Replay month" value={replayMonth} onChange={(event) => setReplayMonth(event.target.value)}>
-                    {recent.replayMonths.map((month) => <option key={month} value={month}>{monthLabel(month)}</option>)}
-                  </select>
-                  <button className="button secondary" type="button" disabled={!!pending} onClick={(event) => void runReplay(event, 'cpi-only')}>Load CPI first</button>
-                  <button className="button primary" type="submit" disabled={!!pending}><Play size={15} /> {pending === 'complete' ? 'Replaying…' : 'Run replay'}</button>
-                </form> : <span className="muted toolbar-meta">Checks every 5 minutes</span>}
-              </div>
-              <div className="summary-grid">
-                {(['prices', 'money'] as const).map((series) => {
-                  const row = recent.rows.find((entry) => entry.series === series);
-                  const ready = row?.noteId;
-                  return <section className="summary-card" key={series}>
-                    <div className="summary-top"><SeriesIcon series={series} /><Status label={row ? statusOf(row) : 'Waiting for data'} /></div>
-                    <h2>{series === 'prices' ? 'Price spread' : 'Money supply gap'}</h2>
-                    <div className="summary-reading">{row?.gap != null ? <>{formatSigned(row.gap)} <small>pp</small></> : '—'}</div>
-                    <div className="summary-bottom"><span>{seriesDefinitions[series].formula} · {row ? monthLabel(row.month) : 'Year over year'}</span>
-                      {!!ready && <button className="text-button" onClick={() => void openNote(ready)}>Review note</button>}</div>
-                  </section>;
-                })}
-              </div>
+                {mode === 'replay' ? <div className="replay-actions">
+                  <MonthPicker label="Replay month" month={replayMonth} months={recent.replayMonths} onMonth={chooseReplayMonth} />
+                  <button className="button secondary" type="button" disabled={!replayMonth || selectedReplay?.loading}
+                    onClick={() => void loadReplayMonth(replayMonth, true)}><Play size={15} /> Run replay</button>
+                </div> : <span className="muted toolbar-meta">Checks every 5 minutes</span>}
+          </div>
+          {mode === 'replay' && (selectedReplay?.error ? <p className="notice" role="alert">
+            Could not load {monthLabel(replayMonth)}. {selectedReplay.error}</p>
+            : <p className="replay-status" role="status">{selectedReplay?.loading || !replayData?.loaded
+              ? replayMonth ? 'Loading official archives for ' + monthLabel(replayMonth) + '…' : 'Loading archive months…'
+              : monthLabel(replayMonth) + ' archive ready'}</p>)}
+          {page === 'sources' ? ready && <SourceHealth checks={mode === 'replay' ? replayData?.checks ?? [] : recent.checks}
+            progress={mode === 'live' ? recent.collectionProgress : []} demoSources={mode === 'live' ? recent.demoSources : undefined}
+            analyzing={mode === 'live' && recent.analyzing} range={mode === 'live' ? recent.collectionRange : undefined} archive={mode === 'replay'} />
+            : <>
+              {reportMonth && <section aria-labelledby="reports-heading">
+                <div className="reports-heading"><div><h2 id="reports-heading">Reports</h2><p>{monthLabel(reportMonth)}</p></div>
+                  {mode === 'live' && <MonthPicker label="Report month" month={reportMonth} months={liveMonths} onMonth={(month) => {
+                    noteNavigation.current++;
+                    setLiveChoice(month);
+                  }} />}
+                </div>
+                <ReportOverview mode={mode} month={reportMonth} rows={rows} macro={currentCoverage?.snapshot} ready={ready} openNote={openNote} />
+              </section>}
               <section className="panel release-panel">
                 <div className="panel-header"><div><h2>{mode === 'live' ? 'Recent releases' : 'Replay releases'}</h2>
-                  <p>{recent.rows.length ? recent.rows.length + ' monthly release records' : 'Monthly price and money supply publications'}</p></div><FileText size={19} /></div>
-                {recent.rows.length ? <div className="table-scroll"><table>
+                  <p>{rows.length ? rows.length + ' monthly release records' : 'Monthly price and money supply publications'}</p></div><FileText size={19} /></div>
+                {rows.length ? <div className="table-scroll"><table>
                   <thead><tr><th scope="col">Release</th><th scope="col">Reference month</th><th scope="col">Status</th><th scope="col"><span className="visually-hidden">Action</span></th></tr></thead>
-                  <tbody>{recent.rows.map((row) => <tr key={row.series + row.month}>
+                  <tbody>{rows.map((row) => <tr key={row.series + row.month}>
                     <td><div className="table-release"><SeriesIcon series={row.series} /><div><strong>{seriesDefinitions[row.series].title}</strong>
                       <span>{row.available.length ? row.available.join(' · ') + ' received' : 'Awaiting official readings'}</span></div></div></td>
                     <td>{monthLabel(row.month)}</td>
                     <td><Status label={statusOf(row)} /></td>
                     <td>{row.noteId && <button className="button secondary compact" onClick={() => void openNote(row.noteId!)}>Open note</button>}</td>
                   </tr>)}</tbody>
-                </table></div> : <div className="empty-state"><FileText size={25} /><strong>{mode === 'live' ? 'No releases recorded yet' : 'Choose a month to replay'}</strong>
+                </table></div> : <div className="empty-state"><FileText size={25} /><strong>{mode === 'live' ? 'No releases recorded yet'
+                  : selectedReplay?.error ? 'No saved releases for this month' : 'Loading selected releases'}</strong>
                   <p>{mode === 'live' ? 'Check the official sources or open historical replay to explore a completed release.' : 'Replay loads official snapshots without contacting data sources or DeepSeek.'}</p>
                   {mode === 'live' && <button className="button secondary" onClick={() => changeMode('replay')}>Open historical replay</button>}
                 </div>}
               </section>
-              <MacroMonitor key={mode + ':' + (mode === 'replay' ? replayMonth : '')} mode={mode} replayMonth={replayMonth}
-                recent={recent} openNote={(id) => void openNote(id)} />
+              {ready && <MacroMonitor current={currentCoverage?.snapshot} error={currentCoverage?.error} />}
             </>}
           </>}
       </main>

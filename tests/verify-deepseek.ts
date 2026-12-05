@@ -3,7 +3,7 @@ import { mkdir, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { chromium } from 'playwright';
 import { strFromU8, unzipSync } from 'fflate';
-import { buildFacts, type ToolActivity } from '../src/domain.ts';
+import { buildFacts } from '../src/domain.ts';
 import { ResearchAgent } from '../src/server/agent.ts';
 import { createApp } from '../src/server/app.ts';
 import { OfficialCrawler } from '../src/server/crawler.ts';
@@ -11,11 +11,13 @@ import { loadMacroReplay } from '../src/server/macro-crawler.ts';
 import { archiveMacro } from '../src/server/macro-store.ts';
 import { fetchOfficial, loadReplay, OfficialFetchError, replayArticles } from '../src/server/sources.ts';
 import { Store } from '../src/server/store.ts';
-import { templateInterpretation } from '../src/server/deepseek.ts';
-import { ingest, Workflow } from '../src/server/workflow.ts';
+import { deepSeekHeaders, templateInterpretation } from '../src/server/deepseek.ts';
+import { Workflow } from '../src/server/workflow.ts';
 import { cleanTestDatabase } from './test-database.ts';
 
 const month = '2026-10';
+const archivesOnly = process.argv.includes('--archives-only');
+deepSeekHeaders();
 const candidate = (await replayArticles()).find((item) => item.month === month && item.kind === 'ppi');
 assert.ok(candidate, 'The official October PPI URL is unavailable.');
 const databaseUrl = await cleanTestDatabase();
@@ -35,7 +37,7 @@ try {
   const savedPpi = documents.find(({ month: period, kind }) => period === month && kind === 'ppi');
   assert.ok(savedPpi);
   const octoberPrice = documents.filter((item) => item.month === month && ['cpi', 'price-context'].includes(item.kind));
-  let ppiSource = 'the official website';
+  let ppiSource = archivesOnly ? 'the official archive' : 'the official website';
   let nbsChecks = 0;
   let ppiAttempts = 0;
   const crawler = new OfficialCrawler(async (publisher) => {
@@ -47,6 +49,7 @@ try {
     const fixture = octoberPrice.find((item) => item.url === url);
     if (fixture) return fixture.html;
     if (++ppiAttempts === 1) throw new OfficialFetchError('Staged timeout for the known PPI article.', true);
+    if (archivesOnly) return savedPpi.html;
     try { return await fetchOfficial(url, publisher); }
     catch (error) {
       ppiSource = 'the archived official response after a network error';
@@ -55,7 +58,7 @@ try {
     }
   });
 
-  const agent = new ResearchAgent({ crawler });
+  const agent = new ResearchAgent({ crawler, ...(archivesOnly && { search: async () => [] }) });
   const clock = () => new Date('2026-11-09T01:40:00Z');
   const workflow = new Workflow(store, agent, { check: async () => ({ releases: [], checks: [] }) }, clock);
   const start = performance.now();
@@ -63,9 +66,9 @@ try {
   assert.equal(nbsChecks, 1);
   assert.equal(ppiAttempts, 2);
   const elapsed = Math.round(performance.now() - start);
-  const activity: ToolActivity[] = (await store.checks()).flatMap((check) => check.activity ?? []);
+  const collectionActivity = (await store.checks()).flatMap((check) => check.activity ?? []);
   const release = (await store.releases('live')).find((row) => row.series === 'prices' && row.month === month);
-  assert.ok(release?.noteId, 'The official PPI reading is still missing. ' + JSON.stringify(activity));
+  assert.ok(release?.noteId, 'The official PPI reading is still missing. ' + JSON.stringify(collectionActivity));
   const note = await store.note(release.noteId);
   const { facts, interpretation } = note.current;
   assert.equal(facts.series, 'prices');
@@ -75,15 +78,19 @@ try {
   assert.ok(interpretation.research?.attribution.findings.length, 'October has enough evidence for at least one grounded finding.');
   assert.equal(facts.gap, '5');
   assert.equal(facts.change, '0.9');
-  assert.ok(activity.some(({ tool, sourceIds }) => tool === 'collect_official_releases' && sourceIds.includes('PPI')));
+  assert.ok(collectionActivity.some(({ tool, sourceIds }) => tool === 'collect_official_releases' && sourceIds.includes('PPI')));
+  assert.ok(interpretation.activity?.some(({ tool }) => tool === 'load_skill'));
+  assert.equal(interpretation.attributionReview?.status, 'completed');
+  assert.ok(interpretation.research?.attribution.findings.some(({ supportingQuote }) => supportingQuote));
   assert.ok(facts.macroReadings?.some(({ indicator, value }) => indicator === 'PMI_ORDERS' && value === '49.4'));
   assert.ok(facts.macroReadings?.some(({ indicator, value }) => indicator === 'PMI_INPUTS' && value === '56.8'));
   assert.ok(!facts.evidence.some(({ id }) => /TSF|BUDGET|RETAIL/.test(id)));
   console.log('October Price Flash saved in ' + elapsed + ' ms with PPI from ' + ppiSource
     + '. Research loop: ' + interpretation.generationMs + ' ms.');
-  for (const entry of activity.filter(({ month: period }) => period === month)) {
+  for (const entry of [...collectionActivity, ...(interpretation.activity ?? [])].filter(({ month: period }) => period === month)) {
     console.log(entry.tool + ' · ' + entry.result + ' [' + entry.sourceIds.join(', ') + ']');
   }
+  console.log('Independent attribution review: ' + JSON.stringify(interpretation.attributionReview));
   for (const { text, evidenceIds } of interpretation.paragraphs) console.log(text + ' [' + evidenceIds.join(', ') + ']');
 
   const app = await createApp({ databaseUrl, scheduled: false });
@@ -99,6 +106,8 @@ try {
       await page.getByText('Agent-generated · DeepSeek', { exact: false }).waitFor();
       assert.match(await page.locator('.reading-spread').innerText(), /\+5\.0/);
       await page.getByRole('heading', { name: 'Outlook & Investment Implications' }).waitFor();
+      await page.getByRole('button', { name: 'View supporting quote' }).first().click();
+      await page.getByRole('heading', { name: 'Supporting quote', exact: true }).waitFor();
 
       const path = '/api/notes/' + note.id + '/export?versionId=' + note.current.id + '&revision=' + note.current.revision;
       const [zip, pdf] = await Promise.all(['markdown', 'pdf'].map((format) =>

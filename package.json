@@ -9,6 +9,7 @@
     "start": "node --env-file-if-exists=.env --import tsx src/server/index.ts",
     "build": "tsc --noEmit && vite build",
     "db:migrate": "node --env-file-if-exists=.env --import tsx src/server/migrate.ts",
+    "backfill:history": "node --env-file-if-exists=.env src/server/backfill-history.ts",
     "test": "node --import tsx --test tests/domain.test.ts",
     "test:integration": "node --env-file-if-exists=.env --import tsx --test tests/integration.test.ts",
     "test:e2e": "node --env-file-if-exists=.env --import tsx --test tests/e2e.test.ts",

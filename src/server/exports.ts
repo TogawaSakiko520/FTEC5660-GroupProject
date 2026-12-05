@@ -2,8 +2,8 @@ import { chromium, type Browser } from 'playwright';
 import { strToU8, zipSync } from 'fflate';
 import {
   analysisLead, dataVersionMessage, displayPublished, evidenceRevisionDate, formatSigned, indicatorNames, interpretationParts, methodLabel, monthLabel,
-  publicationLabel, publisherNames,
-  researchSections, researchVersionLabel, seriesDefinitions, signalLabels, type NoteDetail, type NoteFacts,
+  publicationName, publisherNames,
+  researchSections, seriesDefinitions, signalLabels, type NoteDetail, type NoteFacts,
 } from '../domain.ts';
 import { macroIndicators, macroPeriodLabel, macroTitle, macroValueLabel, type MacroReading } from '../macro.ts';
 
@@ -55,25 +55,26 @@ function macroTable(readings: MacroReading[]) {
 export function renderMarkdown(note: NoteDetail) {
   const { facts, interpretation, approvedAt, createdAt } = note.current;
   const title = facts.series === 'macro' ? macroTitle : seriesDefinitions[facts.series].title;
+  const name = publicationName(note.mode, interpretation.method, note.current.publicationReason);
+  const method = methodLabel(interpretation.method);
   const unresolved = interpretation.figureChecks?.filter(({ status }) => status === 'unlocated') ?? [];
   const report = [
     '# ' + title + ' | ' + monthLabel(note.month),
     '',
-    (note.mode === 'replay' ? 'Historical replay · ' : '') + researchVersionLabel(note.current)
-      + ' · ' + displayPublished(approvedAt ?? createdAt) + ' · ' + methodLabel(interpretation.method)
-      + (publicationLabel(note.current.publicationReason) ? ' · ' + publicationLabel(note.current.publicationReason) : ''),
+    [name, displayPublished(createdAt), method !== name && method, approvedAt && 'Approved'].filter(Boolean).join(' · '),
     '',
     ...(facts.asOf ? [(facts.series === 'macro' ? 'Evidence available through ' : 'Context available through ')
       + displayPublished(facts.asOf), ''] : []),
     ...(facts.series === 'macro' ? [] : flashReadings(facts)),
-    '## Interpretation',
+    interpretation.method === 'Data version' ? '## Analysis status' : '## Interpretation',
     '',
-    ...(interpretation.method === 'Data version' ? [dataVersionMessage(note.current.analysisState), ''] : []),
+    ...(interpretation.method === 'Data version' ? [dataVersionMessage(note.current), ''] : []),
     ...interpretation.paragraphs.flatMap((_, index) => [
       ...(interpretation.format === 'research' ? ['### ' + researchSections[index], ''] : []),
-      ...interpretationParts(interpretation, index).flatMap(({ text, evidenceIds }) => [
+      ...interpretationParts(interpretation, index).flatMap(({ text, evidenceIds, quoteText }) => [
         (facts.series !== 'macro' && interpretation.format === 'research' && !interpretation.skill && index === 0 ? analysisLead(facts) + ' ' : '')
           + escapeMarkdown(text) + ' ' + evidenceIds.map((id) => '[' + id + '](#sources)').join(' '), '',
+        ...(quoteText ? ['> ' + escapeMarkdown(quoteText), ''] : []),
       ]),
     ]),
     ...(facts.series === 'macro' ? [
@@ -109,7 +110,12 @@ export class Exporter {
   }
 
   async render(origin: string, note: NoteDetail, format: 'pdf' | 'markdown') {
-    const name = 'china-' + note.series + '-' + note.month + '-v' + note.current.number + '-r' + note.current.revision;
+    const { current } = note;
+    const publication = publicationName(note.mode, current.interpretation.method, current.publicationReason)
+      .toLowerCase().replaceAll(' ', '-');
+    const timestamp = current.createdAt.replace(/[:.]/g, '-');
+    const name = ['china', note.series, note.month, note.mode, publication, timestamp,
+      current.revision > 1 && 'edit-' + current.revision].filter(Boolean).join('-');
     const markdownPackage = (chart?: Uint8Array) => ({
       body: Buffer.from(zipSync({
         [name + '.md']: strToU8(renderMarkdown(note)),
