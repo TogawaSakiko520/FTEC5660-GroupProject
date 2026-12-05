@@ -110,6 +110,7 @@ select { color: #253850; border: 1px solid #d5deeb; border-radius: 8px; backgrou
 .status i { width: 6px; height: 6px; background: currentColor; border-radius: 100%; flex: none; }
 .status.success { color: #13604e; background: #e7f5ec; }
 .status.review { color: #865117; background: #fff0d6; }
+.status.error { color: #932c32; background: #fdebec; }
 .panel-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 17px 19px; border-bottom: 1px solid var(--border); }
 .panel-header p { color: var(--muted); font-size: .88rem; margin-top: 3px; }
 .panel-header svg { flex: none; color: #5d7187; }
@@ -147,6 +148,11 @@ td:last-child { text-align: right; }
 .source-url a, .source-original { display: inline-flex; align-items: center; gap: 5px; font-weight: 650; }
 .source-row p, .source-row details { margin-top: 5px; color: var(--muted); font-size: .9rem; overflow-wrap: anywhere; }
 .source-row summary { cursor: pointer; }
+.collection-items { margin: 10px 0 0; padding: 0; list-style: none; }
+.collection-items li { padding: 6px 0; }
+.collection-items li div { display: flex; gap: 7px; align-items: center; flex-wrap: wrap; }
+.collection-items li div > span:not(.status) { color: var(--muted); font-size: .88rem; }
+.collection-items li p { margin: 3px 0 0; }
 .agent-activity li + li { margin-top: 8px; }
 .agent-activity code { color: var(--navy); }
 .review-title { margin: 13px 0 20px; }

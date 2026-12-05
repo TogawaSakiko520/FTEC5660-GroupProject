@@ -1,8 +1,8 @@
 import { isDeepStrictEqual } from 'node:util';
 import { Pool, type PoolClient } from 'pg';
 import {
-  type CheckResult, type DocumentKind, type Interpretation, type Mode, type NoteDetail,
-  type NoteVersion, type Paragraph, type ReleaseRow, type ReportFacts, type ReportSeries, type SourceDocument,
+  type AnalysisState, type CheckResult, type DocumentKind, type Interpretation, type Mode, type NoteDetail,
+  type NoteVersion, type Paragraph, type PublicationReason, type ReleaseRow, type ReportFacts, type ReportSeries, type SourceDocument,
 } from '../domain.ts';
 import { supportedReferences } from './deepseek.ts';
 import { type MacroReading } from '../macro.ts';
@@ -26,6 +26,8 @@ interface VersionRow {
   approved_at: Date | null;
   facts: ReportFacts;
   interpretation: Interpretation;
+  publication_reason?: PublicationReason;
+  analysis_state?: AnalysisState;
 }
 
 interface NoteRow {
@@ -39,6 +41,7 @@ function toVersion(row: VersionRow): NoteVersion {
   return {
     id: row.id, number: row.number, revision: row.revision, createdAt: row.created_at.toISOString(),
     approvedAt: row.approved_at?.toISOString() ?? null, facts: row.facts, interpretation: row.interpretation,
+    publicationReason: row.publication_reason ?? undefined, analysisState: row.analysis_state ?? undefined,
   };
 }
 
@@ -57,8 +60,8 @@ export function sameRelease(left: SourceDocument, right: SourceDocument) {
 
 export function sameResearchInputs(left: ReportFacts, right: ReportFacts) {
   return isDeepStrictEqual(
-    { ...left, evidence: left.evidence.filter((item) => !item.fromTool) },
-    { ...right, evidence: right.evidence.filter((item) => !item.fromTool) },
+    { ...left, evidence: left.evidence.filter((item) => !item.fromTool && !item.supplemental) },
+    { ...right, evidence: right.evidence.filter((item) => !item.fromTool && !item.supplemental) },
   );
 }
 
@@ -81,35 +84,38 @@ export class Store {
     }
   }
 
-  async documents(mode: Mode): Promise<SourceDocument[]> {
+  async documents(mode: Mode, history = false): Promise<SourceDocument[]> {
     const { rows } = await this.pool.query<{
-      kind: DocumentKind; period: string; url: string; published_at: string; fetched_at: Date;
+      kind: DocumentKind; period: string; url: string; published_at: string; fetched_at: Date; available_at: Date; id: number;
       title: string; html: string; background: SourceDocument['background']; commentary: SourceDocument['commentary'];
       observations: SourceDocument['observations'];
     }>(`
-      SELECT r.kind, r.period, r.url, r.published_at, r.fetched_at, r.title, r.background, r.commentary,
+      SELECT r.id, r.kind, r.period, r.url, r.published_at, r.fetched_at, r.available_at, r.title, r.background, r.commentary,
         CASE WHEN r.kind='money' THEN r.html ELSE '' END AS html,
         COALESCE((SELECT jsonb_agg(jsonb_build_object(
           'indicator', o.indicator, 'month', o.period, 'value', o.value::text, 'unit', o.unit,
           'frequency', o.frequency, 'definition', o.definition, 'locator', o.locator, 'excerpt', o.excerpt
         ) ORDER BY o.indicator) FROM observations o WHERE o.release_id = r.id), '[]') AS observations
       FROM (
-        SELECT DISTINCT ON (kind, period) *
+        SELECT ${history ? '' : 'DISTINCT ON (kind, period)'} *
         FROM releases WHERE mode = $1 AND kind IN ('cpi', 'ppi', 'price-context', 'money') ORDER BY kind, period, id DESC
-      ) r
+      ) r ORDER BY r.id
     `, [mode]);
     return rows.map((row) => ({
       kind: row.kind, publisher: row.kind === 'money' ? 'PBOC' : 'NBS',
       month: row.period, url: row.url, title: row.title, publishedAt: row.published_at,
-      fetchedAt: row.fetched_at.toISOString(), html: row.html, observations: row.observations,
+      fetchedAt: row.fetched_at.toISOString(), availableAt: row.available_at.toISOString(), releaseId: row.id,
+      html: row.html, observations: row.observations,
       background: row.background ?? undefined,
       commentary: row.commentary ?? undefined,
     }));
   }
 
   async currentNotes(mode: Mode) {
-    const { rows } = await this.pool.query<NoteRow & { number: number; version_id: number; approved_at: Date | null; facts: ReportFacts }>(`
-      SELECT n.*, v.number, v.id AS version_id, v.approved_at, v.facts
+    const { rows } = await this.pool.query<NoteRow & {
+      number: number; version_id: number; approved_at: Date | null; facts: ReportFacts; method: Interpretation['method'];
+    }>(`
+      SELECT n.*, v.number, v.id AS version_id, v.approved_at, v.facts, v.interpretation->>'method' AS method
       FROM notes n JOIN LATERAL (
         SELECT * FROM note_versions WHERE note_id = n.id ORDER BY number DESC LIMIT 1
       ) v ON true
@@ -123,10 +129,11 @@ export class Store {
     await this.transaction(async (client) => {
       for (const doc of changed) {
         const { rows: [{ id }] } = await client.query<{ id: number }>(`
-          INSERT INTO releases (mode, kind, period, url, published_at, fetched_at, title, html, background, commentary, publisher)
-          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11) RETURNING id
+          INSERT INTO releases (mode, kind, period, url, published_at, fetched_at, title, html, background, commentary, publisher, available_at)
+          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,release_time($12)) RETURNING id
         `, [mode, doc.kind, doc.month, doc.url, doc.publishedAt, doc.fetchedAt, doc.title, doc.html,
-          doc.background ?? null, doc.commentary ? JSON.stringify(doc.commentary) : null, doc.publisher]);
+          doc.background ?? null, doc.commentary ? JSON.stringify(doc.commentary) : null, doc.publisher,
+          doc.availableAt ?? doc.publishedAt]);
         for (const row of doc.observations) {
           await client.query(`
             INSERT INTO observations (release_id, indicator, period, value, unit, frequency, definition, locator, excerpt)
@@ -163,7 +170,7 @@ export class Store {
       const note = notes.find((row) => row.series === series && row.period === doc.month);
       const data = groups.get(key) ?? {
         month: doc.month, series, available: [], noteId: note?.id ?? null, approved: Boolean(note?.approved_at),
-        gap: note?.facts && note.facts.series !== 'macro' ? note.facts.gap : null, publishedAt: null,
+        gap: note?.facts && note.facts.series !== 'macro' ? note.facts.gap : null, publishedAt: null, method: note?.method,
       };
       if (doc.observations.length) {
         for (const value of doc.observations) {
@@ -179,32 +186,36 @@ export class Store {
   async saveChecks(checks: CheckResult[]) {
     for (const check of checks) {
       await this.pool.query(`
-        INSERT INTO source_checks (publisher, checked_at, articles, errors, activity) VALUES ($1,$2,$3,$4,$5)
+        INSERT INTO source_checks (publisher, checked_at, articles, errors, activity, collection) VALUES ($1,$2,$3,$4,$5,$6)
         ON CONFLICT (publisher) DO UPDATE SET checked_at = EXCLUDED.checked_at,
-          articles = EXCLUDED.articles, errors = EXCLUDED.errors,
+          articles = EXCLUDED.articles, errors = EXCLUDED.errors, collection = EXCLUDED.collection,
           activity = CASE WHEN EXCLUDED.activity = '[]'::jsonb THEN source_checks.activity ELSE EXCLUDED.activity END
-      `, [check.publisher, check.checkedAt, check.articles, JSON.stringify(check.errors), JSON.stringify(check.activity ?? [])]);
+      `, [check.publisher, check.checkedAt, check.articles, JSON.stringify(check.errors), JSON.stringify(check.activity ?? []),
+        check.collection ?? null]);
     }
   }
 
   async checks(): Promise<CheckResult[]> {
     const { rows } = await this.pool.query('SELECT * FROM source_checks ORDER BY publisher');
     return rows.map((row) => ({ publisher: row.publisher, checkedAt: row.checked_at.toISOString(),
-      articles: row.articles, errors: row.errors, activity: row.activity }));
+      articles: row.articles, errors: row.errors, activity: row.activity, collection: row.collection ?? undefined }));
   }
 
   async note(id: number, versionId?: number): Promise<NoteDetail> {
     const { rows: [note] } = await this.pool.query<NoteRow>('SELECT * FROM notes WHERE id = $1', [id]);
     if (!note) throw new WorkflowError(404, 'Note not found.');
     const { rows } = await this.pool.query<VersionRow>(`
-      SELECT * FROM note_versions WHERE note_id = $1 ORDER BY number DESC
+      SELECT v.*, CASE WHEN j.state IN ('pending', 'unavailable') THEN j.state END AS analysis_state
+      FROM note_versions v LEFT JOIN analysis_jobs j ON v.id = j.data_version_id
+      WHERE v.note_id = $1 ORDER BY v.number DESC
     `, [id]);
     const versions = rows.map(toVersion);
     const current = versionId ? versions.find((version) => version.id === versionId) : versions[0];
     if (!current) throw new WorkflowError(404, 'Note version not found.');
     return {
       id: note.id, mode: note.mode, series: note.series, month: note.period, current,
-      history: versions.map(({ id: version, number, createdAt, approvedAt }) => ({ id: version, number, createdAt, approvedAt })),
+      history: versions.map(({ id: version, number, createdAt, approvedAt, publicationReason, interpretation }) =>
+        ({ id: version, number, createdAt, approvedAt, publicationReason, method: interpretation.method })),
     };
   }
 
@@ -219,11 +230,13 @@ export class Store {
         throw new WorkflowError(409, 'This draft has changed. Reopen the latest version and review it again.');
       }
       if (paragraphs) {
+        if (current.interpretation.method === 'Data version') throw new WorkflowError(409, 'This version only contains verified data.');
         if (!supportedReferences(paragraphs, current.facts)) throw new WorkflowError(400, 'Unknown evidence reference.');
-        if (current.interpretation.format === 'research' && paragraphs.length !== 3) {
-          throw new WorkflowError(400, 'A research note requires three sections.');
+        if (current.interpretation.format === 'research'
+          && (paragraphs.length !== 3 || !paragraphs[0].evidenceIds.length || !paragraphs[2].evidenceIds.length)) {
+          throw new WorkflowError(400, 'A research note requires three sections and evidence for the assessment and outlook.');
         }
-        const interpretation = { ...current.interpretation, paragraphs,
+        const interpretation = { ...current.interpretation, paragraphs, research: undefined,
           figureChecks: current.interpretation.figureChecks?.filter(({ paragraph }) =>
             isDeepStrictEqual(paragraphs[paragraph], current.interpretation.paragraphs[paragraph])),
         };

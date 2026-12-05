@@ -41,9 +41,12 @@ export class MacroCrawler {
   private last?: { result: Collection; checked: number };
   constructor(private read: Read = fetchOfficial) {}
 
-  async check(manual: boolean): Promise<Collection> {
+  async check(manual: boolean, onCheck?: (result: CheckResult) => void): Promise<Collection> {
     const started = Date.now();
-    if (!manual && this.last && started - this.last.checked < 5 * 60_000) return this.last.result;
+    if (!manual && this.last && started - this.last.checked < 5 * 60_000) {
+      this.last.result.checks.forEach((check) => onCheck?.(check));
+      return this.last.result;
+    }
     const collected: Collection = { releases: [], checks: [] };
     const months = recentOfficialMonths();
     const article = async (kind: MacroKind, publisher: Publisher, item: ArticleLink) =>
@@ -54,9 +57,13 @@ export class MacroCrawler {
       const results = await Promise.allSettled(jobs);
       const releases = results.flatMap((item) => item.status === 'fulfilled' ? item.value : []);
       collected.releases.push(...releases);
-      collected.checks.push({ publisher, checkedAt, articles: releases.length,
-        errors: results.flatMap((item) => item.status === 'rejected'
-          ? [item.reason instanceof Error ? item.reason.message : 'Macro source check failed.'] : []) });
+      const errors = results.flatMap((item) => item.status === 'rejected'
+        ? [item.reason instanceof Error ? item.reason.message : 'Macro source check failed.'] : []);
+      const check: CheckResult = { publisher, checkedAt, articles: releases.length, errors, collection: {
+        state: errors.length ? (results.some((item) => item.status === 'fulfilled') ? 'partial' : 'failed') : 'complete', items: [],
+      } };
+      collected.checks.push(check);
+      onCheck?.(check);
     }
 
     async function selectArticles(index: Promise<ArticleLink[]>, predicate: RegExp, kind: MacroKind, publisher: Publisher, cap = 2) {

@@ -4,9 +4,28 @@ import {
   buildFacts, definitionFor, evaluateMacroSignal, shiftMonth, type DocumentKind, type Indicator, type SourceDocument,
 } from '../src/domain.ts';
 import { macroBasis, macroSnapshot, type MacroId, type MacroReading } from '../src/macro.ts';
-import { researchInterpretation } from '../src/server/deepseek.ts';
+import { researchInterpretation } from '../src/server/research-output.ts';
 import { parseMarket } from '../src/server/macro-market.ts';
 import { parseMacroArticle } from '../src/server/macro-sources.ts';
+import { withPublisherRequest } from '../src/server/sources.ts';
+
+test('runs publishers independently and passes a released slot to the next request', async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const started: string[] = [];
+  const nbs = Array.from({ length: 6 }, (_, index) => withPublisherRequest('NBS', async () => {
+    started.push('NBS-' + index);
+    await gate;
+    if (!index) throw new Error('One request failed.');
+  }));
+  const pbc = withPublisherRequest('PBOC', async () => { started.push('PBOC'); });
+  await pbc;
+  assert.deepEqual(started, ['NBS-0', 'NBS-1', 'NBS-2', 'NBS-3', 'PBOC']);
+  release();
+  const results = await Promise.allSettled(nbs);
+  assert.deepEqual(started.slice(-2), ['NBS-4', 'NBS-5']);
+  assert.equal(results.filter(({ status }) => status === 'fulfilled').length, 5);
+});
 
 function release(kind: DocumentKind, indicator: Indicator, month: string, value: string): SourceDocument {
   return {
@@ -114,28 +133,35 @@ test('corrects a sourced percentage without filtering dates, points, or scenario
       commentary: [{ id: 'CPI_CONTEXT', locator: 'Annual change',
         excerpt: '汽油价格上涨22.4%，影响CPI同比上涨约0.63个百分点。食品价格下降2.9%。' }] },
   ])!;
-  const paragraphs = [
-    { text: 'The spread was 5 pp in 2026-10.', evidenceIds: ['PPI', 'CPI'] },
-    { text: 'Gasoline rose 22.5% and added 0.63 pp. Food fell 3.1%. Another figure was 122.5%.',
-      evidenceIds: ['CPI_CONTEXT'],
+  const sourceQuote = '汽油价格上涨22.4%';
+  const draft = {
+    assessment: { text: 'CPI was {{reading:CPI}} in 2026-10.', readingIds: ['CPI'], evidenceIds: ['CPI'] },
+    attribution: { findings: [{
+      kind: 'official', text: 'Gasoline rose 22.5% and added 0.63 pp.', evidenceIds: ['CPI_CONTEXT'], sourceQuote,
       reportedFigures: [
-        { draftValue: '22.5%', evidenceId: 'CPI_CONTEXT', sourceQuote: '汽油价格上涨22.4%' },
+        { draftValue: '22.5%', evidenceId: 'CPI_CONTEXT', sourceQuote },
         { draftValue: '0.63 pp', evidenceId: 'CPI_CONTEXT', sourceQuote: '影响CPI同比上涨约0.63个百分点' },
-        { draftValue: '3.1%', evidenceId: 'CPI_CONTEXT', sourceQuote: '食品价格下降3.1%' },
-      ] },
-    { text: 'Over the next 1–3 months, monitor 10-year CGBs.', evidenceIds: ['PPI'] },
-  ];
-  const note = researchInterpretation({ finish_reason: 'stop', message: { content: JSON.stringify({ paragraphs }) } }, facts);
-  assert.equal(note.paragraphs[1].text, 'Gasoline rose 22.4% and added 0.63 pp. Food fell 3.1%. Another figure was 122.5%.');
-  assert.equal(note.paragraphs[2].text, paragraphs[2].text);
-  assert.deepEqual(note.figureChecks?.map(({ status }) => status), ['corrected', 'located', 'unlocated']);
+      ],
+    }] },
+    outlook: { condition: 'If oil rises 5% over the next 1–3 months.', implication: 'Inflation pressure may persist.',
+      watch: 'Monitor 10-year CGBs.', evidenceIds: ['PPI'] },
+  };
+  const validate = () => researchInterpretation({ finish_reason: 'stop', message: { content: JSON.stringify(draft) } }, facts);
+  const note = validate();
+  assert.equal(note.paragraphs[0].text, 'CPI was +0.7% in 2026-10.');
+  assert.equal(note.research?.attribution.findings[0].text, 'Gasoline rose 22.4% and added 0.63 pp.');
+  assert.match(note.paragraphs[2].text, /5% over the next 1–3 months.*10-year CGBs/);
+  assert.deepEqual(note.figureChecks?.map(({ status }) => status), ['corrected', 'located']);
 
-  paragraphs[1].text = 'One component rose 22.5%, another rose 22.5%, and the contribution was 22.5 pp.';
-  paragraphs[1].reportedFigures = [
-    { draftValue: '22.5%', evidenceId: 'CPI_CONTEXT', sourceQuote: '汽油价格上涨22.4%' },
-    { draftValue: '22.5 pp', evidenceId: 'CPI_CONTEXT', sourceQuote: '汽油价格上涨22.4%' },
-  ];
-  const ambiguous = researchInterpretation({ finish_reason: 'stop', message: { content: JSON.stringify({ paragraphs }) } }, facts);
-  assert.equal(ambiguous.paragraphs[1].text, paragraphs[1].text);
-  assert.deepEqual(ambiguous.figureChecks?.map(({ status }) => status), ['unlocated', 'unlocated']);
+  draft.assessment.text = 'CPI fell 97%.';
+  assert.throws(validate, /97% is unsupported/);
+  draft.assessment.text = 'CPI was {{reading:CPI}}.';
+  draft.attribution.findings[0].text = 'CPI increased 22.5 pp.';
+  draft.attribution.findings[0].reportedFigures = [{ draftValue: '22.5 pp', evidenceId: 'CPI_CONTEXT', sourceQuote }];
+  assert.throws(validate, /could not be located with its unit/);
+  const narrowed = researchInterpretation({ finish_reason: 'stop', message: { content: JSON.stringify(draft) } }, facts, true);
+  assert.deepEqual(narrowed.research?.attribution.findings, []);
+  assert.match(narrowed.paragraphs[1].text, /available sources did not verify/);
+  draft.attribution.findings[0].text = 'The release reported higher gasoline prices.';
+  assert.match(validate().paragraphs[1].text, /higher gasoline prices/);
 });

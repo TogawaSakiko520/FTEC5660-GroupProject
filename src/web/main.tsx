@@ -5,9 +5,10 @@ import {
   Database, Download, FileText, LayoutDashboard, Play, RefreshCw,
 } from 'lucide-react';
 import {
-  analysisLead, displayPublished, formatSigned, methodLabel, monthLabel, paragraphLimit, publisherNames,
+  analysisLead, dataVersionMessage, displayPublished, evidenceRevisionDate, formatSigned, interpretationParts, methodLabel, monthLabel, paragraphLimit,
+  publicationLabel, publisherNames,
   researchSections, seriesDefinitions, shiftMonth, signalLabels,
-  type CheckResult, type Mode, type NoteDetail, type Paragraph, type ReleaseRow, type ReportSeries,
+  type CheckResult, type CollectionItem, type CollectionProgress, type Mode, type NoteDetail, type Paragraph, type ReleaseRow, type ReportSeries,
 } from '../domain.ts';
 import { chinaDate, macroTitle, monthlyRequired, type MacroView } from '../macro.ts';
 import { MacroReadings, MissingMacroReadings } from './macro.tsx';
@@ -17,9 +18,11 @@ import './styles.css';
 type Page = 'releases' | 'sources';
 type RecentReleases = {
   rows: ReleaseRow[]; checks: CheckResult[]; checking: boolean; replayMonths: string[]; macroMonths: string[];
+  collectionProgress: CollectionProgress[]; analyzing: boolean;
 };
 const emptyReleases: RecentReleases = {
   rows: [], checks: [], checking: false, replayMonths: ['2026-10', '2026-09', '2026-08'], macroMonths: [],
+  collectionProgress: [], analyzing: false,
 };
 const sourceLinks = {
   NBS: 'https://www.stats.gov.cn/sj/zxfb/',
@@ -43,11 +46,17 @@ async function api<T>(path: string, request: { method?: string; body?: unknown }
 }
 
 function statusOf(row: ReleaseRow) {
-  return row.approved ? 'Approved' : row.noteId ? 'Research ready' : 'Waiting for data';
+  return reportStatus(row.approved, row.noteId, row.method);
+}
+
+function reportStatus(approved: boolean, id: number | null, method?: NoteDetail['current']['interpretation']['method']) {
+  return approved ? 'Approved' : method === 'Data version' ? 'Data version' : id ? 'Research ready' : 'Waiting for data';
 }
 
 function Status({ label }: { label: string }) {
-  const tone = label === 'Approved' || label === 'Connected' ? 'success' : label === 'Research ready' ? 'review' : 'waiting';
+  const tone = ['Approved', 'Connected', 'Completed', 'Verified'].includes(label) ? 'success'
+    : label === 'Fetch error' ? 'error'
+      : ['Research ready', 'Retrying', 'Needs review', 'Partial success'].includes(label) ? 'review' : 'waiting';
   return <span className={'status ' + tone}><i />{label}</span>;
 }
 
@@ -57,18 +66,40 @@ function SeriesIcon({ series }: { series: ReportSeries }) {
   </span>;
 }
 
-function SourceHealth({ checks }: { checks: CheckResult[] }) {
+const collectionLabels: Record<CollectionItem['state'], string> = {
+  checking: 'Checking', verified: 'Verified', waiting: 'Waiting for release', retrying: 'Retrying',
+  'fetch-error': 'Fetch error', 'needs-review': 'Needs review',
+};
+
+function CollectionRows({ items }: { items: CollectionItem[] }) {
+  return <ul className="collection-items">{items.map((item) => <li key={item.month + item.indicator}>
+    <div><strong>{item.indicator}</strong> <span>{monthLabel(item.month)}</span> <Status label={collectionLabels[item.state]} /></div>
+    {item.reason && <p>{item.reason}</p>}
+  </li>)}</ul>;
+}
+
+function SourceHealth({ checks, progress }: { checks: CheckResult[]; progress: CollectionProgress[] }) {
   return <section className="panel source-panel">
     <div className="panel-header"><div><h2>Official sources</h2><p>Last check and processing status</p></div></div>
     {(['NBS', 'PBOC', 'MOF', 'SAFE', 'CFETS', 'CHINABOND', 'TMA'] as const).map((publisher) => {
       const check = checks.find((item) => item.publisher === publisher);
+      const current = progress.find((item) => item.publisher === publisher);
+      const previous = check?.collection?.items;
+      const items = current ? current.items : previous;
+      const state = check?.collection?.state;
       return <div className="source-row" key={publisher}>
         <div className="source-url">
           <a href={sourceLinks[publisher]} target="_blank" rel="noreferrer">{publisherNames[publisher]} <ArrowUpRight size={15} /></a>
-          <Status label={!check ? publisher === 'TMA' ? 'Feed unavailable' : 'Not checked'
-            : check.errors.length ? 'Needs attention' : 'Connected'} />
+          <Status label={current ? current.phase === 'saving' ? 'Saving results' : 'Checking'
+            : state === 'failed' ? 'Fetch error' : state === 'partial' ? 'Partial success' : state === 'complete' ? 'Completed'
+              : !check ? publisher === 'TMA' ? 'Feed unavailable' : 'Not checked'
+                : check.errors.length ? 'Needs attention' : 'Connected'} />
         </div>
         {check && <p>{check.articles} relevant releases read · {displayPublished(check.checkedAt)}</p>}
+        {!!items?.length && <CollectionRows items={items} />}
+        {current && !!previous?.length && <details>
+          <summary>Previous reading results</summary><CollectionRows items={previous} />
+        </details>}
         {!!check?.errors.length && <details><summary>{check.errors.length} source issue{check.errors.length > 1 ? 's' : ''}</summary>
           <ul>{check.errors.map((error, index) => <li key={index}>{error}</li>)}</ul>
         </details>}
@@ -115,7 +146,7 @@ function MacroMonitor({ mode, replayMonth, recent, openNote }: {
     {error && <p className="notice" role="alert">{error}</p>}
     {current && <div className="macro-content">
       <div className="macro-review-link">
-        <div><strong>{macroTitle}</strong> <Status label={current.approved ? 'Approved' : current.noteId ? 'Research ready' : 'Waiting for data'} /></div>
+        <div><strong>{macroTitle}</strong> <Status label={reportStatus(current.approved, current.noteId, current.method)} /></div>
         {current.noteId && <button className="button secondary compact" onClick={() => openNote(current.noteId!)}>Open monthly review</button>}
       </div>
       <MissingMacroReadings indicators={current.missing} />
@@ -129,6 +160,7 @@ function Review({ note, setNote, onBack, onChange }: {
 }) {
   const { current } = note;
   const { facts, interpretation } = current;
+  const dataOnly = interpretation.method === 'Data version';
   const [paragraphs, setParagraphs] = useState<Paragraph[]>(interpretation.paragraphs);
   const [message, setMessage] = useState('');
   const [saving, setSaving] = useState(false);
@@ -136,6 +168,7 @@ function Review({ note, setNote, onBack, onChange }: {
   const [exporting, setExporting] = useState('');
   const [editing, setEditing] = useState(false);
   const source = facts.evidence.find((item) => item.id === selectedSource) ?? facts.evidence[0];
+  const revised = evidenceRevisionDate(source);
   const currentVersion = note.history[0].id === current.id;
   const canEdit = !current.approvedAt && currentVersion;
   const dirty = JSON.stringify(paragraphs) !== JSON.stringify(interpretation.paragraphs);
@@ -187,9 +220,12 @@ function Review({ note, setNote, onBack, onChange }: {
       <div className="research-actions">
         <div className="action-row">
           <select aria-label="Note version" value={current.id} onChange={(event) => void openVersion(Number(event.target.value))}>
-            {note.history.map((version) => <option key={version.id} value={version.id}>Version {version.number}{version.approvedAt ? ' · Approved' : ''}</option>)}
+            {note.history.map((version) => <option key={version.id} value={version.id}>{[
+              'Version ' + version.number, publicationLabel(version.publicationReason),
+              version.method === 'Data version' ? 'Data version' : '', version.approvedAt ? 'Approved' : '',
+            ].filter(Boolean).join(' · ')}</option>)}
           </select>
-          <Status label={current.approvedAt ? 'Approved' : currentVersion ? 'Research ready' : 'Superseded'} />
+          <Status label={current.approvedAt ? 'Approved' : currentVersion ? reportStatus(false, note.id, interpretation.method) : 'Superseded'} />
         </div>
         <div className="action-row">
           <button className="button primary" disabled={!!exporting} onClick={() => void download('markdown')}>
@@ -218,15 +254,19 @@ function Review({ note, setNote, onBack, onChange }: {
           <div className="interpretation-title"><h2>Interpretation</h2>
             <span className="method" title={interpretation.fallbackReason}>{methodLabel(interpretation.method)}
               {interpretation.generationMs !== undefined && ' · ' + (interpretation.generationMs / 1000).toFixed(2) + ' s'}</span></div>
+          {dataOnly && <p>{dataVersionMessage(current.analysisState)}</p>}
           {paragraphs.map((paragraph, index) => <div className="paragraph" key={index}>
             {interpretation.format === 'research' && <h3>{researchSections[index]}</h3>}
-            {facts.series !== 'macro' && interpretation.format === 'research' && index === 0 && <p className="assessment-lead">{analysisLead(facts)}</p>}
+            {facts.series !== 'macro' && interpretation.format === 'research' && !interpretation.skill && index === 0
+              && <p className="assessment-lead">{analysisLead(facts)}</p>}
             {editing ? <textarea aria-label={'Interpretation paragraph ' + (index + 1)} rows={4} maxLength={paragraphLimit} value={paragraph.text}
               onChange={(event) => setParagraphs((all) => all.map((entry, position) => position === index ? { ...entry, text: event.target.value } : entry))} />
-              : <p>{paragraph.text}</p>}
-            <div className="evidence-tags">{paragraph.evidenceIds.map((id) => (
-              <button key={id} onClick={() => setSelectedSource(id)}>{id}</button>
-            ))}</div>
+              : interpretationParts(interpretation, index).map((part, partIndex) => <div key={partIndex}>
+                <p>{part.text}</p>
+                <div className="evidence-tags">{part.evidenceIds.map((id) => (
+                  <button key={id} onClick={() => setSelectedSource(id)}>{id}</button>
+                ))}</div>
+              </div>)}
           </div>)}
           <div className="action-row review-actions">
             {canEdit && (editing ? <>
@@ -234,7 +274,7 @@ function Review({ note, setNote, onBack, onChange }: {
               <button className="button secondary" disabled={saving}
                 onClick={() => { setParagraphs(interpretation.paragraphs); setEditing(false); }}>Cancel</button>
             </> : <>
-              <button className="button secondary" onClick={() => setEditing(true)}>Edit interpretation</button>
+              {!dataOnly && <button className="button secondary" onClick={() => setEditing(true)}>Edit interpretation</button>}
               <button className="button secondary" disabled={saving} onClick={() => void update(true)}><Check size={17} /> Approve version</button>
             </>)}
           </div>
@@ -248,13 +288,14 @@ function Review({ note, setNote, onBack, onChange }: {
         </section>}
       </section>
       <aside className="panel evidence-panel">
-        <div className="panel-header"><div><h2>Source evidence</h2><p>Original publication excerpts</p></div><BookOpen size={19} /></div>
+        <div className="panel-header"><div><h2>Source evidence</h2><p>Time-scoped evidence retrieval · original excerpts</p></div><BookOpen size={19} /></div>
         <div className="evidence-tabs">
           {facts.evidence.map(({ id }) => <button key={id} aria-pressed={source.id === id} onClick={() => setSelectedSource(id)}>{id}</button>)}
         </div>
         <div className="evidence-body">
           <h3>{publisherNames[source.publisher]}</h3>
           <p className="muted">{displayPublished(source.publishedAt)}</p>
+          {revised && <p className="muted">Revision confirmed {revised}</p>}
           <p className="evidence-locator">{source.locator}</p>
           {source.summary && <p className="evidence-locator">{source.summary}</p>}
           <blockquote lang={/\p{Script=Han}/u.test(source.excerpt) ? 'zh-CN' : 'en'}>{source.excerpt}</blockquote>
@@ -284,6 +325,7 @@ function App() {
   const [pending, setPending] = useState('');
   const [message, setMessage] = useState('');
   const [replayMonth, setReplayMonth] = useState('2026-10');
+  const watchingCheck = pending === 'check' || recent.checking;
 
   const load = useCallback(async () => {
     const result = await api<RecentReleases>('/api/releases?mode=' + mode);
@@ -293,9 +335,9 @@ function App() {
   useEffect(() => {
     const refresh = () => void load().catch((error) => setMessage(error.message));
     refresh();
-    const refreshTimer = setInterval(refresh, 6_000);
+    const refreshTimer = setInterval(refresh, watchingCheck ? 1_000 : 6_000);
     return () => clearInterval(refreshTimer);
-  }, [load]);
+  }, [load, watchingCheck]);
 
   function changeMode(next: Mode) {
     if (next !== mode) {
@@ -356,11 +398,11 @@ function App() {
                 ? 'Track China macro releases and download English research packages.'
                 : 'Review the latest connection and parsing results for each publisher.'}</p></div>
             {mode === 'live' && <button className="button primary" disabled={checking} onClick={() => void runCheck()}>
-              <RefreshCw className={checking ? 'spin' : ''} size={16} /> {checking ? 'Checking sources…' : 'Check now'}
+              <RefreshCw className={checking ? 'spin' : ''} size={16} /> {recent.analyzing ? 'Generating analysis…' : checking ? 'Checking sources…' : 'Check now'}
             </button>}
           </header>
           {message && <div className="notice" role="alert"><CircleAlert size={18} /> {message}</div>}
-          {page === 'sources' ? <SourceHealth checks={recent.checks} />
+          {page === 'sources' ? <SourceHealth checks={recent.checks} progress={recent.collectionProgress} />
             : <>
               <div className="workspace-toolbar">
                 <div className="segmented" aria-label="Data mode">

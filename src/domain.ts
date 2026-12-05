@@ -8,6 +8,7 @@ export type DocumentKind = 'ppi' | 'cpi' | 'price-context' | 'money';
 export type Publisher = 'NBS' | 'PBOC' | 'MOF' | 'SAFE' | 'CFETS' | 'CHINABOND' | 'TMA';
 
 export const paragraphLimit = 1399;
+export const monthlyAnomalyThreshold = '0.5';
 export const researchSections = [
   'Indicator Analysis & Assessment',
   'Attribution Analysis',
@@ -40,6 +41,7 @@ export interface Candidate {
   kind: DocumentKind;
   url: string;
   dateHint?: string;
+  referenceMonth?: string;
 }
 
 export interface Observation {
@@ -61,6 +63,8 @@ export interface SourceDocument {
   title: string;
   publishedAt: string;
   fetchedAt: string;
+  availableAt?: string;
+  releaseId?: number;
   html: string;
   observations: Observation[];
   background?: { locator: string; excerpt: string };
@@ -78,7 +82,11 @@ export interface Evidence {
   month?: string;
   kind?: 'reading' | 'commentary' | 'release-status' | 'definition' | 'policy';
   fetchedAt?: string;
+  availableAt?: string;
+  releaseId?: number;
+  indicators?: string[];
   fromTool?: true;
+  supplemental?: true;
   summary?: string;
 }
 
@@ -86,7 +94,7 @@ export interface TrendPoint {
   month: string;
   value: string | null;
   definition: string | null;
-  sources?: { indicator: Indicator; url: string }[];
+  sources?: { indicator: Indicator; url: string; releaseId?: number }[];
 }
 
 export interface NoteFacts {
@@ -137,14 +145,26 @@ export interface Paragraph {
 }
 
 export interface Interpretation {
-  method: 'DeepSeek' | 'Template-generated';
+  method: 'DeepSeek' | 'Template-generated' | 'Data version';
   paragraphs: Paragraph[];
   format?: 'research';
   figureChecks?: FigureCheck[];
   activity?: ToolActivity[];
   fallbackReason?: string;
   generationMs?: number;
+  skill?: { id: string; version: string };
+  research?: ResearchAnalysis;
 }
+
+export interface ResearchAnalysis {
+  assessment: { text: string; readingIds: string[]; evidenceIds: string[] };
+  attribution: { findings: { kind: 'official' | 'inference'; text: string; evidenceIds: string[]; sourceQuote?: string }[];
+    evidenceGap?: string };
+  outlook: { condition: string; implication: string; watch: string; evidenceIds: string[] };
+}
+
+export type PublicationReason = 'initial' | 'correction' | 'coverage' | 'analysis-update';
+export type AnalysisState = 'pending' | 'unavailable';
 
 export interface FigureCheck {
   paragraph: number;
@@ -156,12 +176,14 @@ export interface FigureCheck {
 }
 
 export interface ToolActivity {
-  tool: 'crawl_official_releases' | 'get_context';
+  tool: 'collect_official_releases' | 'load_skill' | 'get_readings' | 'search_evidence' | 'lookup_official_context'
+    | 'crawl_official_releases' | 'get_context';
   month: string;
   publisher: Publisher;
   request: string;
   result: string;
   sourceIds: string[];
+  newSourceIds?: string[];
   calledAt: string;
 }
 
@@ -173,6 +195,8 @@ export interface NoteVersion {
   approvedAt: string | null;
   facts: ReportFacts;
   interpretation: Interpretation;
+  publicationReason?: PublicationReason;
+  analysisState?: AnalysisState;
 }
 
 export interface NoteDetail {
@@ -181,7 +205,8 @@ export interface NoteDetail {
   series: ReportSeries;
   month: string;
   current: NoteVersion;
-  history: Pick<NoteVersion, 'id' | 'number' | 'createdAt' | 'approvedAt'>[];
+  history: (Pick<NoteVersion, 'id' | 'number' | 'createdAt' | 'approvedAt' | 'publicationReason'>
+    & { method: Interpretation['method'] })[];
 }
 
 export interface ReleaseRow {
@@ -192,6 +217,7 @@ export interface ReleaseRow {
   approved: boolean;
   gap: string | null;
   publishedAt: string | null;
+  method?: Interpretation['method'];
 }
 
 export interface CheckResult {
@@ -200,6 +226,22 @@ export interface CheckResult {
   articles: number;
   errors: string[];
   activity?: ToolActivity[];
+  collection?: { state: 'complete' | 'partial' | 'failed'; items: CollectionItem[] };
+}
+
+export interface CollectionItem {
+  indicator: Indicator;
+  month: string;
+  state: 'checking' | 'verified' | 'waiting' | 'retrying' | 'fetch-error' | 'needs-review';
+  stage: 'list' | 'fetch' | 'parse' | 'validation' | 'stored';
+  reason?: string;
+  url?: string;
+}
+
+export interface CollectionProgress {
+  publisher: Publisher;
+  phase: 'checking' | 'saving';
+  items: CollectionItem[];
 }
 
 export function shiftMonth(month: string, offset: number): string {
@@ -242,6 +284,33 @@ export function methodLabel(method: Interpretation['method']) {
   return method === 'DeepSeek' ? 'Agent-generated · DeepSeek' : method;
 }
 
+export function evidenceRevisionDate(source: Evidence) {
+  const published = source.publishedAt.length === 10 ? source.publishedAt + 'T23:59:59.999+08:00' : source.publishedAt;
+  if (source.availableAt && Date.parse(source.availableAt) > Date.parse(published)) return displayPublished(source.availableAt);
+}
+
+export function publicationLabel(reason?: PublicationReason) {
+  return reason === 'correction' ? 'Official correction' : reason === 'coverage' ? 'Coverage update'
+    : reason === 'analysis-update' ? 'Analysis added' : '';
+}
+
+export function dataVersionMessage(state?: AnalysisState) {
+  return state === 'pending' ? 'Verified data are available. Analysis is awaiting a retry.'
+    : state === 'unavailable' ? 'Verified data are available. Analysis is unavailable.'
+      : 'This version contains the verified data and sources.';
+}
+
+export function interpretationParts(interpretation: Interpretation, index: number): Paragraph[] {
+  const attribution = interpretation.research?.attribution;
+  if (index !== 1 || !attribution) return [interpretation.paragraphs[index]];
+  return [
+    ...attribution.findings.map(({ kind, text, evidenceIds }) => ({
+      text: (kind === 'official' ? 'Official explanation. ' : 'Research inference. ') + text, evidenceIds,
+    })),
+    ...(attribution.evidenceGap ? [{ text: 'Evidence gap. ' + attribution.evidenceGap, evidenceIds: [] }] : []),
+  ];
+}
+
 export function evaluateMacroSignal(
   series: Series,
   month: string,
@@ -263,10 +332,10 @@ export function evaluateMacroSignal(
   if (previous && !current.isZero() && !previous.isZero() && current.isNegative() !== previous.isNegative()) {
     return result('SIGN_REVERSAL', 'HIGH', `The ${label} turned ${current.isNegative() ? 'negative' : 'positive'}.`);
   }
-  if (delta?.abs().gte('0.5')) {
+  if (delta?.abs().gte(monthlyAnomalyThreshold)) {
     const magnitude = spread === 'unchanged' ? 'held steady' : `was ${spread}`;
     return result('SIGNIFICANT_ANOMALY', 'HIGH',
-      `The signed ${label} moved ${formatSigned(delta.toString())} pp from the previous month. The absolute size of this monthly change met the 0.5 pp threshold. The absolute gap ${magnitude}.`);
+      `The signed ${label} moved ${formatSigned(delta.toString())} pp from the previous month. The absolute size of this monthly change met the ${monthlyAnomalyThreshold} pp threshold. The absolute gap ${magnitude}.`);
   }
 
   const window = trend.slice(-4);
@@ -293,8 +362,9 @@ export function evaluateMacroSignal(
 
 export function releaseEvidence(doc: SourceDocument, item: Pick<Evidence, 'id' | 'locator' | 'excerpt'>,
   kind: Evidence['kind']): Evidence {
-  const { publisher, url, title, publishedAt, month } = doc;
-  return { ...item, publisher, url, title, publishedAt, month, kind };
+  const { publisher, url, title, publishedAt, month, fetchedAt, availableAt, releaseId } = doc;
+  return { ...item, publisher, url, title, publishedAt, month, kind, fetchedAt, availableAt, releaseId,
+    ...(kind === 'reading' && { indicators: [item.id] }) };
 }
 
 export function analysisLead(facts: NoteFacts) {
@@ -346,7 +416,8 @@ export function buildFacts(series: Series, month: string, documents: SourceDocum
     const point = pair(period);
     return {
       month: period, value: point?.gap ?? null, definition: point?.definition ?? null,
-      ...(point ? { sources: [point.left, point.right].map(({ value, doc }) => ({ indicator: value.indicator, url: doc.url })) } : {}),
+      ...(point ? { sources: [point.left, point.right].map(({ value, doc }) =>
+        ({ indicator: value.indicator, url: doc.url, ...(doc.releaseId ? { releaseId: doc.releaseId } : {}) })) } : {}),
     };
   });
   return {

@@ -94,6 +94,7 @@ export interface MacroView extends Omit<MacroSnapshot, 'readings'> {
   groups: { group: MacroGroup; readings: MacroReading[] }[];
   noteId: number | null;
   approved: boolean;
+  method?: import('./domain.ts').Interpretation['method'];
 }
 
 export const chinaDate = (instant: Date) => new Date(instant.getTime() + 8 * 3600_000).toISOString().slice(0, 10);

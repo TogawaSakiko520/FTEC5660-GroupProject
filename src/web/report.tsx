@@ -1,7 +1,8 @@
 import { useEffect, useRef } from 'react';
 import Chart from 'chart.js/auto';
 import {
-  analysisLead, displayPublished, formatSigned, indicatorNames, methodLabel, monthLabel, publisherNames,
+  analysisLead, dataVersionMessage, displayPublished, evidenceRevisionDate, formatSigned, indicatorNames, interpretationParts, methodLabel,
+  monthLabel, publicationLabel, publisherNames,
   researchSections, researchVersionLabel, seriesDefinitions, signalLabels,
   type NoteDetail, type NoteFacts,
 } from '../domain.ts';
@@ -102,7 +103,8 @@ export function PrintableReport({ note }: { note: NoteDetail }) {
     <div className="print-kicker">CHINA MACRO FLASH NOTES</div>
     <h1>{facts.series === 'macro' ? macroTitle : seriesDefinitions[facts.series].title}</h1>
     <p className="print-date">{monthLabel(note.month)} · {researchVersionLabel(note.current)}{note.mode === 'replay' ? ' · Historical replay' : ''}</p>
-    <p className="print-approval">{displayPublished(approvedAt ?? createdAt)} · {methodLabel(interpretation.method)}</p>
+    <p className="print-approval">{[displayPublished(approvedAt ?? createdAt), methodLabel(interpretation.method),
+      publicationLabel(note.current.publicationReason)].filter(Boolean).join(' · ')}</p>
     {facts.asOf && <p className="print-approval">{facts.series === 'macro' ? 'Evidence' : 'Context'} available through {displayPublished(facts.asOf)}</p>}
     {facts.series !== 'macro' && <>
       <h2>Key readings</h2>
@@ -113,11 +115,13 @@ export function PrintableReport({ note }: { note: NoteDetail }) {
       <TrendSources facts={facts} />
     </>}
     <h2>Interpretation</h2>
-    {interpretation.paragraphs.map((paragraph, index) => (
+    {interpretation.method === 'Data version' && <p>{dataVersionMessage(note.current.analysisState)}</p>}
+    {interpretation.paragraphs.map((_, index) => (
       <section key={index} className="print-section">
         {interpretation.format === 'research' && <h3>{researchSections[index]}</h3>}
-        <p>{facts.series !== 'macro' && interpretation.format === 'research' && index === 0 && analysisLead(facts) + ' '}
-          {paragraph.text} <span className="print-references">[{paragraph.evidenceIds.join(', ')}]</span></p>
+        {interpretationParts(interpretation, index).map(({ text, evidenceIds }, part) =>
+          <p key={part}>{facts.series !== 'macro' && interpretation.format === 'research' && !interpretation.skill && index === 0 && analysisLead(facts) + ' '}
+            {text} {!!evidenceIds.length && <span className="print-references">[{evidenceIds.join(', ')}]</span>}</p>)}
       </section>
     ))}
     {facts.series === 'macro' ? <>
@@ -129,11 +133,14 @@ export function PrintableReport({ note }: { note: NoteDetail }) {
     </>}
     <h2>Sources</h2>
     <ul className="print-sources">
-      {facts.evidence.map((source) => <li key={source.id}>
-        <strong>{source.id}</strong> — <a href={source.url}>{publisherNames[source.publisher]}</a>
-        <span> · {displayPublished(source.publishedAt)} · {source.locator}</span>
-        <p className="print-excerpt" dir="auto">{source.excerpt}</p>
-      </li>)}
+      {facts.evidence.map((source) => {
+        const revised = evidenceRevisionDate(source);
+        return <li key={source.id}>
+          <strong>{source.id}</strong> — <a href={source.url}>{publisherNames[source.publisher]}</a>
+          <span> · {displayPublished(source.publishedAt)} · {source.locator}{revised && ' · Revision confirmed ' + revised}</span>
+          <p className="print-excerpt" dir="auto">{source.excerpt}</p>
+        </li>;
+      })}
     </ul>
     {!!unresolved.length && <section>
       <h3>Figures without a located source</h3>

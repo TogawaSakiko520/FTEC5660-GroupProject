@@ -1,7 +1,8 @@
 import { chromium, type Browser } from 'playwright';
 import { strToU8, zipSync } from 'fflate';
 import {
-  analysisLead, displayPublished, formatSigned, indicatorNames, methodLabel, monthLabel, publisherNames,
+  analysisLead, dataVersionMessage, displayPublished, evidenceRevisionDate, formatSigned, indicatorNames, interpretationParts, methodLabel, monthLabel,
+  publicationLabel, publisherNames,
   researchSections, researchVersionLabel, seriesDefinitions, signalLabels, type NoteDetail, type NoteFacts,
 } from '../domain.ts';
 import { macroIndicators, macroPeriodLabel, macroTitle, macroValueLabel, type MacroReading } from '../macro.ts';
@@ -59,17 +60,21 @@ export function renderMarkdown(note: NoteDetail) {
     '# ' + title + ' | ' + monthLabel(note.month),
     '',
     (note.mode === 'replay' ? 'Historical replay · ' : '') + researchVersionLabel(note.current)
-      + ' · ' + displayPublished(approvedAt ?? createdAt) + ' · ' + methodLabel(interpretation.method),
+      + ' · ' + displayPublished(approvedAt ?? createdAt) + ' · ' + methodLabel(interpretation.method)
+      + (publicationLabel(note.current.publicationReason) ? ' · ' + publicationLabel(note.current.publicationReason) : ''),
     '',
     ...(facts.asOf ? [(facts.series === 'macro' ? 'Evidence available through ' : 'Context available through ')
       + displayPublished(facts.asOf), ''] : []),
     ...(facts.series === 'macro' ? [] : flashReadings(facts)),
     '## Interpretation',
     '',
-    ...interpretation.paragraphs.flatMap(({ text, evidenceIds }, index) => [
+    ...(interpretation.method === 'Data version' ? [dataVersionMessage(note.current.analysisState), ''] : []),
+    ...interpretation.paragraphs.flatMap((_, index) => [
       ...(interpretation.format === 'research' ? ['### ' + researchSections[index], ''] : []),
-      (facts.series !== 'macro' && interpretation.format === 'research' && index === 0 ? analysisLead(facts) + ' ' : '')
-        + escapeMarkdown(text) + ' ' + evidenceIds.map((id) => '[' + id + '](#sources)').join(' '), '',
+      ...interpretationParts(interpretation, index).flatMap(({ text, evidenceIds }) => [
+        (facts.series !== 'macro' && interpretation.format === 'research' && !interpretation.skill && index === 0 ? analysisLead(facts) + ' ' : '')
+          + escapeMarkdown(text) + ' ' + evidenceIds.map((id) => '[' + id + '](#sources)').join(' '), '',
+      ]),
     ]),
     ...(facts.series === 'macro' ? [
       '## Monthly indicators', '', ...macroTable(facts.readings),
@@ -77,9 +82,13 @@ export function renderMarkdown(note: NoteDetail) {
     ] : facts.macroReadings?.length ? ['## Supporting macro indicators', '', ...macroTable(facts.macroReadings)] : []),
     '## Sources',
     '',
-    ...facts.evidence.flatMap((source) => ['- **' + source.id + '** — [' + publisherNames[source.publisher] + '](' + source.url
-      + '), ' + displayPublished(source.publishedAt) + '. ' + source.locator + '.', '',
-      ...source.excerpt.split(/\r?\n/).map((line) => '  > ' + escapeMarkdown(line)), '']),
+    ...facts.evidence.flatMap((source) => {
+      const revised = evidenceRevisionDate(source);
+      return ['- **' + source.id + '** — [' + publisherNames[source.publisher] + '](' + source.url
+        + '), ' + displayPublished(source.publishedAt) + '. ' + source.locator + '.'
+        + (revised ? ' Revision confirmed ' + revised + '.' : ''), '',
+      ...source.excerpt.split(/\r?\n/).map((line) => '  > ' + escapeMarkdown(line)), ''];
+    }),
     '',
     ...(unresolved.length ? ['### Figures without a located source', '', ...unresolved.map((entry) =>
       '- ' + escapeMarkdown(entry.draftValue) + ' — ' + escapeMarkdown(entry.evidenceId) + ', paragraph ' + (entry.paragraph + 1)), ''] : []),

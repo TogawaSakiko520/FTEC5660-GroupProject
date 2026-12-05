@@ -63,9 +63,11 @@ export function discoverArticles(html: string, base: string, publisher: Publishe
   const articles = new Map<string, Candidate>();
   $('a[href]').each((_, element) => {
     const link = $(element);
-    const kind = classify(link.attr('title') ?? link.text(), publisher);
+    const title = link.attr('title') ?? link.text();
+    const kind = classify(title, publisher);
     const url = officialUrl(link.attr('href') ?? '', publisher, base);
-    if (kind && url) articles.set(url, { kind, url });
+    const period = matchText(title).match(monthPattern);
+    if (kind && url) articles.set(url, { kind, url, ...(period ? { referenceMonth: formatMonth(period[1], period[2]) } : {}) });
   });
   return [...articles.values()];
 }
@@ -168,8 +170,43 @@ export function extractSupportingArticle(publisher: Publisher, html: string) {
   return { title, publishedAt: articleDate($), paragraphs };
 }
 
-export async function fetchOfficial(url: string, publisher: Publisher, timeout = 12_000, keepQuery = false,
+const requestQueues = new Map<Publisher, { active: number; waiting: (() => void)[] }>();
+export const publisherRequestLimit = 4;
+
+export async function withPublisherRequest<T>(publisher: Publisher, request: () => Promise<T>) {
+  const queue = requestQueues.get(publisher) ?? { active: 0, waiting: [] };
+  requestQueues.set(publisher, queue);
+  if (queue.active >= publisherRequestLimit) await new Promise<void>((resolve) => queue.waiting.push(resolve));
+  else queue.active++;
+  try { return await request(); }
+  finally {
+    const next = queue.waiting.shift();
+    if (next) next();
+    else if (--queue.active === 0) requestQueues.delete(publisher);
+  }
+}
+
+export class OfficialFetchError extends Error {
+  constructor(message: string, readonly temporary: boolean) { super(message); }
+}
+
+export function fetchOfficial(url: string, publisher: Publisher, timeout = 12_000, keepQuery = false,
   method: 'GET' | 'POST' = 'GET') {
+  return withPublisherRequest(publisher, async () => {
+    try { return await readOfficial(url, publisher, timeout, keepQuery, method); }
+    catch (error) {
+      if (error instanceof DOMException && error.name === 'TimeoutError') {
+        throw new OfficialFetchError('The official request timed out.', true);
+      }
+      if (error instanceof TypeError && error.message === 'fetch failed') {
+        throw new OfficialFetchError('The official request could not connect.', true);
+      }
+      throw error;
+    }
+  });
+}
+
+async function readOfficial(url: string, publisher: Publisher, timeout: number, keepQuery: boolean, method: 'GET' | 'POST') {
   let next = officialUrl(url, publisher, undefined, keepQuery);
   const signal = AbortSignal.timeout(timeout);
   for (let attempt = 0; next && attempt < 4; attempt += 1) {
@@ -182,7 +219,7 @@ export async function fetchOfficial(url: string, publisher: Publisher, timeout =
       next = location ? officialUrl(location, publisher, next, keepQuery) : null;
       continue;
     }
-    if (!response.ok) throw new Error('HTTP ' + response.status);
+    if (!response.ok) throw new OfficialFetchError('HTTP ' + response.status, response.status === 408 || response.status >= 500);
     const bytes = await response.arrayBuffer();
     const encoding = /charset\s*=\s*['"]?([\w-]+)/i.exec(response.headers.get('content-type') ?? '')?.[1] ?? 'utf-8';
     return new TextDecoder(encoding).decode(bytes);
@@ -190,23 +227,27 @@ export async function fetchOfficial(url: string, publisher: Publisher, timeout =
   throw new Error('The source redirected outside its official site or redirected too many times.');
 }
 
-export async function discoverSource(publisher: Publisher) {
+export interface Discovery {
+  candidates: Candidate[];
+  errors: string[];
+  listsChecked: number;
+}
+
+export async function discoverSource(publisher: Publisher): Promise<Discovery> {
   const list = sourceLists[publisher];
-  const recent = fetchOfficial(list, publisher).then((html) => discoverArticles(html, list, publisher));
-  if (publisher === 'PBOC') {
-    const candidates = await recent;
-    if (!candidates.length) throw new Error('No financial statistics reports were found on the official index.');
-    return candidates.slice(0, 6);
-  }
-  const olderLists = [1, 2, 3, 4].map((page) => new URL('index_' + page + '.html', list).href);
-  const optionalLists = [...olderLists, priceInterpretations].map((url) => fetchOfficial(url, publisher)
-    .then((html) => discoverArticles(html, url, 'NBS')).catch(() => []));
-  const [candidates, ...supporting] = await Promise.all([recent, ...optionalLists]);
-  const articles = [...new Map([...candidates, ...supporting.flat()].map((item) => [item.url, item])).values()];
+  const lists = publisher === 'NBS'
+    ? [list, ...[1, 2, 3, 4].map((page) => new URL('index_' + page + '.html', list).href), priceInterpretations] : [list];
+  const results = await Promise.allSettled(lists.map(async (url) =>
+    discoverArticles(await fetchOfficial(url, publisher), url, publisher)));
+  const errors = results.flatMap((result, index) => result.status === 'rejected'
+    ? [lists[index] + ' — ' + (result.reason instanceof Error ? result.reason.message : 'List request failed.')] : []);
+  const listsChecked = results.length - errors.length;
+  const found = results.flatMap((result) => result.status === 'fulfilled' ? result.value : []);
+  const articles = [...new Map(found.map((item) => [item.url, item])).values()];
+  if (publisher === 'PBOC') return { candidates: articles.slice(0, 6), errors, listsChecked };
   const prices = articles.filter((item) => item.kind !== 'price-context');
-  if (!prices.length) throw new Error('No CPI or PPI releases were found on the official index.');
   const contexts = articles.filter((item) => item.kind === 'price-context');
-  return [...prices.slice(0, 12), ...contexts.slice(0, 3)];
+  return { candidates: [...prices.slice(0, 12), ...contexts.slice(0, 3)], errors, listsChecked };
 }
 
 export interface ReplayArticle extends Candidate {

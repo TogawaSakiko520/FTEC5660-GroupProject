@@ -4,23 +4,56 @@ import { buildFacts } from '../src/domain.ts';
 import { macroSnapshot, type MacroId } from '../src/macro.ts';
 import { ResearchAgent } from '../src/server/agent.ts';
 import { OfficialCrawler } from '../src/server/crawler.ts';
-import type { Chat } from '../src/server/deepseek.ts';
+import { archivePassages } from '../src/server/context.ts';
+import { renderMarkdown } from '../src/server/exports.ts';
+import type { Chat, ChatMessage, Choice } from '../src/server/deepseek.ts';
 import { loadMacroReplay } from '../src/server/macro-crawler.ts';
 import { archiveMacro, readMacro } from '../src/server/macro-store.ts';
-import { extractDocument, loadReplay } from '../src/server/sources.ts';
+import { extractDocument, loadReplay, OfficialFetchError } from '../src/server/sources.ts';
 import { Store } from '../src/server/store.ts';
 import { ingest, Workflow } from '../src/server/workflow.ts';
 import { cleanTestDatabase } from './test-database.ts';
 
-test('fills a missing official release through the Agent, records context, and versions corrected inputs', async () => {
+function requestTool(name: string, args: object, id = name): Choice {
+  return { finish_reason: 'tool_calls', message: { tool_calls: [
+    { id, type: 'function', function: { name, arguments: JSON.stringify(args) } },
+  ] } };
+}
+
+function gate() {
+  let open!: () => void;
+  const promise = new Promise<void>((resolve) => { open = resolve; });
+  return { promise, resolve: open };
+}
+
+function taskInput(messages: ChatMessage[]) {
+  const task = messages.find((message) => message.role === 'user')!;
+  assert.equal(task.role, 'user');
+  return JSON.parse(task.content) as {
+    series: string; month: string; skillId: string; gap: string; signal: { code: string };
+    readings: { id: string; evidenceIds: string[] }[];
+  };
+}
+
+function validDraft(task: ReturnType<typeof taskInput>, gasoline = false): Choice {
+  const { id, evidenceIds } = task.readings[0];
+  const paragraphs = {
+    assessment: { text: 'The releases establish the headline picture.', readingIds: [id], evidenceIds },
+    attribution: gasoline ? { findings: [{
+      kind: 'official', text: 'Gasoline prices rose 22.5% YoY.', evidenceIds: ['CPI_CONTEXT'], sourceQuote: '汽油价格上涨22.4%',
+      reportedFigures: [{ draftValue: '22.5%', evidenceId: 'CPI_CONTEXT', sourceQuote: '汽油价格上涨22.4%' }],
+    }] } : { findings: [], evidenceGap: 'The releases provide limited detail on the drivers.' },
+    outlook: { condition: 'If the same divergence persists.', implication: 'Price transmission may remain uneven.',
+      watch: 'Monitor the next release over the next 1–3 months.', evidenceIds },
+  };
+  return { finish_reason: 'stop', message: { content: JSON.stringify(paragraphs) } };
+}
+
+test('collects a missing official reading, loads report skills, and executes bounded evidence tools', async () => {
   const store = new Store(await cleanTestDatabase());
   try {
     const documents = await loadReplay('2026-10', 'complete');
-    const expected = {
-      '2026-08': ['3', '-3.4'],
-      '2026-09': ['4.1', '-4'],
-      '2026-10': ['5', '-2.7'],
-    };
+    const expected = { '2026-08': ['3', '-3.4'], '2026-09': ['4.1', '-4'], '2026-10': ['5', '-2.7'] };
     for (const [month, [price, money]] of Object.entries(expected)) {
       assert.equal(buildFacts('prices', month, documents)?.gap, price);
       assert.equal(buildFacts('money', month, documents)?.gap, money);
@@ -28,57 +61,78 @@ test('fills a missing official release through the Agent, records context, and v
     const quarterly = documents.find((doc) => doc.month === '2026-09' && doc.kind === 'money')!;
     assert.match(quarterly.title, /前三季度/);
     assert.deepEqual(quarterly.observations.map((item) => [item.indicator, item.value]), [['M1', '3.2'], ['M2', '7.2']]);
-
     const octoberPpi = documents.find((doc) => doc.month === '2026-10' && doc.kind === 'ppi')!;
     let checksNbs = 0;
+    let ppiRequests = 0;
+    const retryStarted = gate();
+    const releaseRetry = gate();
+    const analysisStarted = gate();
+    const releaseAnalysis = gate();
     const crawler = new OfficialCrawler(async (publisher) => {
       if (publisher === 'NBS') checksNbs += 1;
-      return documents.filter((doc) => doc.publisher === publisher && (checksNbs !== 1 || doc !== octoberPpi));
-    }, async (url) => documents.find((doc) => doc.url === url)!.html);
+      return { candidates: documents.filter((doc) => doc.publisher === publisher)
+        .map((doc) => ({ ...doc, referenceMonth: doc.month })), errors: [], listsChecked: 1 };
+    }, async (url) => {
+      if (url === octoberPpi.url) {
+        ppiRequests++;
+        if (ppiRequests === 1) throw new OfficialFetchError('The official request timed out.', true);
+        if (ppiRequests === 2) {
+          retryStarted.resolve();
+          await releaseRetry.promise;
+        }
+      }
+      return documents.find((doc) => doc.url === url)!.html;
+    });
     const valid = 'https://www.pbc.gov.cn/policy/official.html';
     const future = 'https://www.pbc.gov.cn/policy/future.html';
     const offsite = 'https://example.test/policy/other.html';
     const fetched: string[] = [];
-    const chat: Chat = async (messages, { tools, finish } = {}) => {
-      const input = JSON.parse(messages.findLast(({ role }) => role === 'user')!.content!);
-      if (tools?.[0].function.name === 'crawl_official_releases') {
-        assert.deepEqual(input.missing, ['PPI']);
-        const call = (publisher: string) => ({ id: publisher, type: 'function' as const,
-          function: { name: 'crawl_official_releases', arguments: JSON.stringify({ publisher, month: input.month }) } });
-        return { finish_reason: 'tool_calls', message: { tool_calls: [call('PBOC'), call('NBS')] } };
+    const loaded = new Set<string>();
+    let attributionRepairs = 0;
+    const chat: Chat = async (messages, { force, finish } = {}) => {
+      const input = taskInput(messages);
+      if (messages[0].content?.startsWith('Write only the attribution section')) {
+        attributionRepairs++;
+        const draft = validDraft({ ...input, readings: [{ id: 'PPI', evidenceIds: ['PPI'] }] }, true);
+        return { finish_reason: 'stop', message: { content: JSON.stringify(JSON.parse(draft.message.content!).attribution) } };
+      }
+      if (force) {
+        assert.equal(force, 'load_skill');
+        loaded.add(input.skillId);
+        const step = requestTool('load_skill', { id: input.skillId });
+        if (input.series === 'prices' && input.month === '2026-10') {
+          analysisStarted.resolve();
+          await releaseAnalysis.promise;
+          step.message.tool_calls!.push(...requestTool('search_evidence', { passageId: 'CPI_CONTEXT' }, 'premature').message.tool_calls!);
+        }
+        return step;
       }
       const price = input.series === 'prices' && input.month === '2026-10';
       const money = input.series === 'money' && input.month === '2026-10';
-      if ((price || money) && !finish) {
-        if (price) {
-          assert.equal(input.gap, '5');
-          assert.equal(input.signal.code, 'SIGNIFICANT_ANOMALY');
-          assert.ok(messages.some((message) => message.role === 'tool' && message.content.includes(octoberPpi.url)));
-        }
-        const call = (id: string, args: object) => ({
-          id, type: 'function' as const, function: { name: 'get_context', arguments: JSON.stringify(args) },
-        });
-        return { finish_reason: 'tool_calls', message: { tool_calls: [
-          call('context', { topic: price ? 'policy_context' : 'release_drivers' }),
-          ...(money ? [call('credit', { topic: 'macro_indicators', group: 'Money and credit' })] : []),
-        ] } };
+      if (price) {
+        assert.equal(input.gap, '5');
+        assert.equal(input.signal.code, 'SIGNIFICANT_ANOMALY');
+        const count = messages.filter((message) => message.role === 'tool' && message.tool_call_id !== 'premature').length;
+        if (count === 1) return requestTool('search_evidence', { passageId: 'CPI_CONTEXT' });
+        if (count === 2) return requestTool('lookup_official_context', { topic: 'policy_context', publisher: 'PBOC' });
+        assert.equal(finish, true);
       }
       if (money) {
-        const credit = messages.find((message) => message.role === 'tool' && message.tool_call_id === 'credit');
+        const count = messages.filter(({ role }) => role === 'tool').length;
+        if (count === 1) return requestTool('get_readings', { group: 'Money and credit' });
+        if (count === 2) return requestTool('lookup_official_context', { topic: 'release_drivers', publisher: 'PBOC' });
+        const credit = messages.find((message) => message.role === 'tool' && message.tool_call_id === 'get_readings');
         assert.ok(credit?.role === 'tool');
-        const payload = JSON.parse(credit.content);
-        assert.ok(payload.readings.some((reading: { indicator: string; value: string }) =>
+        assert.ok(JSON.parse(credit.content).readings.some((reading: { indicator: string; value: string }) =>
           reading.indicator === 'TSF_YOY' && reading.value === '7.2'));
       }
-      const refs = input.series === 'prices' ? ['PPI', 'CPI'] : ['M1', 'M2'];
-      const paragraphs = [
-        { text: 'The official readings establish the spread.', evidenceIds: refs },
-        price ? { text: 'Gasoline prices rose 22.5% YoY.', evidenceIds: ['CPI_CONTEXT', 'PBOC_POLICY'],
-          reportedFigures: [{ draftValue: '22.5%', evidenceId: 'CPI_CONTEXT', sourceQuote: '汽油价格上涨22.4%' }] }
-          : { text: 'The headline reports establish the direction of the divergence.', evidenceIds: refs },
-        { text: 'Over the next 1–3 months, monitor the next report.', evidenceIds: refs },
-      ];
-      return { finish_reason: 'stop', message: { content: JSON.stringify({ paragraphs }) } };
+      const draft = validDraft(input, price);
+      if (price) {
+        const output = JSON.parse(draft.message.content!);
+        output.attribution.findings.push({ kind: 'inference', text: 'An unsupported figure was 99%.', evidenceIds: ['CPI_CONTEXT'] });
+        draft.message.content = JSON.stringify(output);
+      }
+      return draft;
     };
     const agent = new ResearchAgent({ crawler, chat,
       search: async (query) => query.includes('M1 M2') ? [] : [offsite, future, valid],
@@ -89,53 +143,160 @@ test('fills a missing official release through the Agent, records context, and v
           + '<meta name="PubDate" content="' + date + '"><div id="zoom"><p>会议研究货币政策和流动性安排。</p></div>';
       },
     });
-    const workflow = new Workflow(store, agent, { check: async () => ({ releases: [], checks: [] }) });
-    const firstCheck = await workflow.check();
-    assert.equal(firstCheck.documents, documents.length);
-    assert.equal((await store.releases('live')).filter(({ noteId }) => noteId).length, 6);
-    assert.equal(checksNbs, 2);
+    const workflow = new Workflow(store, agent, { check: async () => ({ releases: [], checks: [] }) },
+      () => new Date('2026-11-19T12:00:00Z'));
+    const running = workflow.check();
+    try {
+      await Promise.race([retryStarted.promise, running.then(() => assert.fail('The targeted retry did not start.'))]);
+      assert.equal(workflow.check(true), running);
+      const october = workflow.collectionProgress.find(({ publisher }) => publisher === 'NBS')!.items
+        .filter(({ month }) => month === '2026-10');
+      assert.deepEqual(october.map(({ indicator, state }) => [indicator, state]), [['CPI', 'verified'], ['PPI', 'retrying']]);
+      assert.ok((await store.documents('live')).some(({ month, kind }) => month === '2026-10' && kind === 'cpi'));
+      releaseRetry.resolve();
+      await Promise.race([analysisStarted.promise, running.then(() => assert.fail('October analysis did not start.'))]);
+      assert.equal(workflow.analyzing, true);
+      assert.deepEqual(workflow.collectionProgress, []);
+      assert.ok((await store.checks()).some(({ collection }) => collection?.items.some(
+        ({ indicator, month, state }) => indicator === 'PPI' && month === '2026-10' && state === 'verified')));
+    } finally {
+      releaseRetry.resolve();
+      releaseAnalysis.resolve();
+    }
+    const first = await running;
+    assert.deepEqual(first, { documents: documents.length, drafts: 7 });
+    assert.equal(checksNbs, 1);
+    assert.equal(ppiRequests, 2);
     assert.deepEqual(new Set(fetched), new Set([future, valid]));
-    const checks = await store.checks();
-    assert.ok(checks.some(({ activity }) => activity?.some((entry) =>
-      entry.tool === 'crawl_official_releases' && entry.sourceIds.includes('PPI'))));
-    assert.ok(checks.some(({ activity }) => activity?.some((entry) =>
-      entry.tool === 'get_context' && entry.result === 'No matching official evidence was located.')));
-    assert.ok(checks.some(({ activity }) => activity?.some((entry) =>
-      entry.tool === 'get_context' && entry.sourceIds.includes('MACRO_TSF_YOY'))));
+    const checks = (await store.checks()).flatMap(({ activity }) => activity ?? []);
+    assert.ok(checks.some(({ tool, sourceIds }) => tool === 'collect_official_releases' && sourceIds.includes('PPI')));
+    assert.ok(checks.some(({ tool, result }) => tool === 'lookup_official_context' && result === 'No verified matching passage.'));
+    assert.ok(checks.some(({ tool, sourceIds }) => tool === 'get_readings' && sourceIds.includes('MACRO_TSF_YOY')));
     assert.deepEqual(await workflow.check(), { documents: 0, drafts: 0 });
-    assert.equal(checksNbs, 3);
 
     const price = (await store.releases('live')).find((row) => row.month === '2026-10' && row.series === 'prices')!;
     const original = (await store.note(price.noteId!)).current;
     assert.equal(original.interpretation.method, 'DeepSeek');
-    assert.equal(original.interpretation.paragraphs[1].text, 'Gasoline prices rose 22.4% YoY.');
+    assert.equal(attributionRepairs, 1);
+    assert.equal(original.interpretation.research?.attribution.findings[0].text, 'Gasoline prices rose 22.4% YoY.');
     assert.equal(original.facts.evidence.find(({ id }) => id === 'PBOC_POLICY')?.url, valid);
-    await store.review(price.noteId!, original.id, original.revision);
-    const cpi = documents.find((doc) => doc.month === '2026-10' && doc.kind === 'cpi')!;
-    const revised = {
-      ...cpi,
-      observations: [{ ...cpi.observations[0], value: '0.8', excerpt: 'Simulated official correction for testing.' }],
-    };
-    const invalidAgent = new ResearchAgent({ chat: async () => ({
-      finish_reason: 'stop', message: { content: JSON.stringify({ paragraphs: Array.from({ length: 3 },
-        () => ({ text: 'Unsupported context.', evidenceIds: ['UNKNOWN'] })) }) },
-    }) });
-    assert.deepEqual(await ingest(store, 'live', [revised], { agent: invalidAgent }), { documents: 1, drafts: 1 });
-    const note = await store.note(price.noteId!);
-    assert.equal(note.current.number, 2);
-    assert.equal(note.current.facts.series, 'prices');
-    assert.equal(note.current.facts.gap, '4.9');
-    assert.equal(note.current.interpretation.method, 'Template-generated');
-    assert.equal(note.current.approvedAt, null);
-    const approved = (await store.note(price.noteId!, original.id)).current;
-    assert.equal(approved.facts.series, 'prices');
-    assert.equal(approved.facts.gap, '5');
-    assert.ok(approved.approvedAt);
-    await assert.rejects(store.review(price.noteId!, original.id, original.revision), { status: 409 });
-    assert.deepEqual(await store.releases('replay'), []);
 
+    await archiveMacro(store, 'live', await loadMacroReplay('2026-10'));
+    await ingest(store, 'live', [], { agent, macro: { asOf: '2026-11-20T16:30:00+08:00', reviewMonths: ['2026-10'] } });
+    assert.deepEqual(loaded, new Set(['price-flash', 'money-flash', 'macro-monthly']));
+    assert.equal((await store.currentNotes('live')).find(({ series }) => series === 'macro')?.method, 'DeepSeek');
+
+    const cpi = documents.find((doc) => doc.month === '2026-10' && doc.kind === 'cpi')!;
     const sourceWithWrongMonth = cpi.html.replace(/2026年10月份居民消费价格/g, '2026年11月份居民消费价格');
     assert.throws(() => extractDocument(cpi, sourceWithWrongMonth), /Missing or conflicting/);
+  } finally { await store.pool.end(); }
+});
+
+test('waits for undiscovered readings and records parsing problems without retrying the page', async () => {
+  const [cpi] = (await loadReplay('2026-10', 'complete')).filter(({ month, kind }) => month === '2026-10' && kind === 'cpi');
+  let reads = 0;
+  const crawler = new OfficialCrawler(async () => ({
+    candidates: [{ kind: 'cpi', url: cpi.url, referenceMonth: cpi.month }], errors: [], listsChecked: 1,
+  }), async () => {
+    reads++;
+    return '<html><title>Bad reader fixture</title></html>';
+  });
+  const result = await crawler.collect('NBS', {
+    months: [cpi.month], known: [], progress: () => {}, archive: async () => { throw new Error('Invalid data must not be saved.'); },
+  });
+  assert.equal(reads, 1);
+  assert.deepEqual(result.result.collection?.items.map(({ indicator, state, stage }) => [indicator, state, stage]),
+    [['CPI', 'needs-review', 'parse'], ['PPI', 'waiting', 'list']]);
+});
+
+test('publishes data on timeout, resumes the frozen job after restart, and versions same-date corrections', async () => {
+  const url = await cleanTestDatabase();
+  let store = new Store(url);
+  const month = '2026-10';
+  try {
+    const all = await loadReplay(month, 'complete');
+    const docs = all.filter((doc) => doc.month === month && doc.kind !== 'money');
+    let now = new Date('2026-11-10T04:00:00Z');
+    const clock = () => now;
+    const failure = new ResearchAgent({ chat: async () => { throw new Error('Model timeout'); } });
+    assert.deepEqual(await ingest(store, 'live', docs, { agent: failure, now: clock }), { documents: 3, drafts: 1 });
+    const price = (await store.releases('live')).find(({ series }) => series === 'prices')!;
+    const initial = (await store.note(price.noteId!)).current;
+    assert.equal(initial.interpretation.method, 'Data version');
+    assert.equal(initial.analysisState, 'pending');
+    assert.match(renderMarkdown(await store.note(price.noteId!)), /Data version[\s\S]*\+5\.0 pp[\s\S]*awaiting a retry/);
+    assert.deepEqual(await ingest(store, 'live', [], { agent: failure, now: clock }), { documents: 0, drafts: 0 });
+
+    await archivePassages(store, 'live', [{ html: '<p>Later-discovered official commentary.</p>', evidence: {
+      id: 'LATE_CONTEXT', kind: 'commentary', month, publisher: 'NBS', url: 'https://www.stats.gov.cn/late.html',
+      title: 'Later-discovered commentary', publishedAt: '2026-11-08', locator: 'Opening paragraph', excerpt: 'Later-discovered commentary.',
+    } }]);
+    await store.pool.end();
+    store = new Store(url);
+    let retryRequests = 0;
+    const recovered = new ResearchAgent({ chat: async (messages, { force, tools } = {}) => {
+      const task = taskInput(messages);
+      if (force) return requestTool('load_skill', { id: task.skillId });
+      if (!messages.some((message) => message.role === 'tool' && message.tool_call_id === 'search_evidence')) {
+        if (task.series === 'prices') {
+          retryRequests++;
+          assert.ok(!tools?.some(({ function: entry }) => entry.name === 'lookup_official_context'));
+        }
+        return requestTool('search_evidence', { topic: 'release_drivers' });
+      }
+      if (task.series === 'prices') assert.ok(!JSON.stringify(messages).includes('LATE_CONTEXT'));
+      return validDraft(task);
+    } });
+    now = new Date('2026-11-10T04:05:00Z');
+    const results = await Promise.all([
+      ingest(store, 'live', [], { agent: recovered, now: clock }),
+      ingest(store, 'live', [], { agent: recovered, now: clock }),
+    ]);
+    assert.equal(results.reduce((sum, { drafts }) => sum + drafts, 0), 1);
+    const updated = await store.note(price.noteId!);
+    assert.equal(updated.current.number, 2);
+    assert.equal(updated.current.publicationReason, 'analysis-update');
+    assert.equal(updated.current.interpretation.method, 'DeepSeek');
+    assert.equal(retryRequests, 1);
+    await store.review(updated.id, updated.current.id, updated.current.revision);
+
+    const cpi = docs.find((doc) => doc.kind === 'cpi')!;
+    now = new Date('2026-11-20T09:00:00Z');
+    let repairAttempts = 0;
+    const invalid = new ResearchAgent({ chat: async (messages, { force } = {}) => {
+      if (force) return requestTool('load_skill', { id: taskInput(messages).skillId });
+      if (messages.filter(({ role }) => role === 'user').length > 1) repairAttempts++;
+      return { finish_reason: 'stop', message: { content: '{"invalid":true}' } };
+    } });
+    const revised = { ...cpi, fetchedAt: now.toISOString(),
+      observations: [{ ...cpi.observations[0], value: '0.8', excerpt: 'Simulated official correction.' }] };
+    assert.deepEqual(await ingest(store, 'live', [revised], { agent: invalid, now: clock }), { documents: 1, drafts: 1 });
+    const correction = (await store.note(price.noteId!)).current;
+    assert.equal(correction.publicationReason, 'correction');
+    assert.equal(correction.facts.series, 'prices');
+    assert.equal(correction.facts.gap, '4.9');
+    assert.equal(correction.interpretation.method, 'Data version');
+    assert.ok(!correction.facts.evidence.some(({ id }) => id === 'LATE_CONTEXT'));
+    const old = (await store.note(price.noteId!, initial.id)).current;
+    assert.equal(old.facts.series, 'prices');
+    assert.equal(old.facts.gap, '5');
+    assert.notEqual(old.facts.evidence.find(({ id }) => id === 'CPI')?.releaseId,
+      correction.facts.evidence.find(({ id }) => id === 'CPI')?.releaseId);
+    assert.ok((await store.note(price.noteId!, updated.current.id)).current.approvedAt);
+
+    await archiveMacro(store, 'live', await loadMacroReplay(month));
+    await ingest(store, 'live', all.filter((doc) => doc.kind === 'money' && doc.month === month), {
+      agent: recovered, now: clock, macro: { asOf: now.toISOString(), reviewMonths: [month] },
+    });
+    const review = (await store.currentNotes('live')).find(({ series }) => series === 'macro')!;
+    assert.ok(review.facts.evidence.some(({ id }) => id === 'LATE_CONTEXT'));
+    for (const minute of ['05', '15', '30']) {
+      now = new Date('2026-11-20T09:' + minute + ':00Z');
+      assert.deepEqual(await ingest(store, 'live', [], { agent: invalid, now: clock }), { documents: 0, drafts: 0 });
+    }
+    assert.equal(repairAttempts, 3);
+    assert.equal((await store.note(price.noteId!)).current.analysisState, 'unavailable');
+    assert.equal((await store.note(price.noteId!)).history.length, 3);
   } finally { await store.pool.end(); }
 });
 

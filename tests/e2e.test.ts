@@ -5,10 +5,15 @@ import { test } from 'node:test';
 import { chromium } from 'playwright';
 import { strFromU8, unzipSync } from 'fflate';
 import { createApp } from '../src/server/app.ts';
+import { ResearchAgent } from '../src/server/agent.ts';
+import { loadReplay } from '../src/server/sources.ts';
+import { Store } from '../src/server/store.ts';
+import { ingest } from '../src/server/workflow.ts';
 import { cleanTestDatabase } from './test-database.ts';
 
 test('downloads October flashes and the monthly review as soon as their inputs are ready', { timeout: 90_000 }, async (context) => {
-  const app = await createApp({ databaseUrl: await cleanTestDatabase(), scheduled: false });
+  const databaseUrl = await cleanTestDatabase();
+  const app = await createApp({ databaseUrl, scheduled: false });
   context.after(() => app.close());
   const origin = await app.listen({ host: '127.0.0.1', port: 0 });
   const browser = await chromium.launch(process.env.CHROMIUM_EXECUTABLE_PATH
@@ -120,6 +125,29 @@ test('downloads October flashes and the monthly review as soon as their inputs a
     assert.equal(bytes.subarray(0, 5).toString(), '%PDF-');
     assert.ok(bytes.includes(Buffer.from(fiscalLink!)));
     if (capture) await pdf.saveAs(join(capture, pdf.suggestedFilename()));
+
+    const store = new Store(databaseUrl);
+    try {
+      const docs = (await loadReplay('2026-10', 'complete')).filter((doc) => doc.month === '2026-10' && doc.kind !== 'money');
+      const agent = new ResearchAgent({ chat: async () => { throw new Error('Simulated model timeout'); } });
+      await ingest(store, 'live', docs, { agent, now: () => new Date('2026-11-09T02:00:00Z') });
+    } finally { await store.pool.end(); }
+    await page.getByRole('main').getByRole('button', { name: 'Release monitor', exact: true }).click();
+    await page.getByRole('button', { name: 'Live releases' }).click();
+    await priceRow.getByText('Data version', { exact: true }).waitFor();
+    await priceRow.getByRole('button', { name: 'Open note' }).click();
+    await page.getByText('Verified data are available. Analysis is awaiting a retry.').waitFor();
+    const pendingDataZip = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download Markdown' }).click();
+    const dataZip = unzipSync(new Uint8Array(await readFile((await (await pendingDataZip).path())!)));
+    const dataMarkdown = strFromU8(dataZip[Object.keys(dataZip).find((name) => name.endsWith('.md'))!]);
+    assert.match(dataMarkdown, /Data version[\s\S]*\+5\.0 pp[\s\S]*awaiting a retry/);
+    assert.ok(dataZip['spread-trend.png']?.length);
+    const pendingDataPdf = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download PDF' }).click();
+    const dataPdf = await pendingDataPdf;
+    assert.ok((await readFile((await dataPdf.path())!)).includes(Buffer.from('www.stats.gov.cn')));
+    if (capture) await dataPdf.saveAs(join(capture, 'october-data-version.pdf'));
   } finally {
     await browser.close();
   }

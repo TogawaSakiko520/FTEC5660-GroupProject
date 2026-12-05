@@ -50,7 +50,8 @@ export async function createApp(options: Options) {
     const [rows, checks, catalog] = await Promise.all([
       store.releases(mode), mode === 'live' ? store.checks() : [], macroMonths(store, mode),
     ]);
-    return { rows, checks, checking: mode === 'live' && workflow.checking, replayMonths: months, macroMonths: catalog };
+    return { rows, checks, checking: mode === 'live' && workflow.checking, replayMonths: months, macroMonths: catalog,
+      collectionProgress: mode === 'live' ? workflow.collectionProgress : [], analyzing: mode === 'live' && workflow.analyzing };
   });
 
   app.get('/api/macro', async (request): Promise<MacroView> => {
@@ -66,7 +67,8 @@ export async function createApp(options: Options) {
     const groups = macroGroups.map((group) => ({
       group, readings: snapshot.readings.filter(({ indicator }) => macroIndicators[indicator][1] === group),
     }));
-    return { month, asOf: cutoff, missing: snapshot.missing, groups, noteId: note?.id ?? null, approved: Boolean(note?.approved_at) };
+    return { month, asOf: cutoff, missing: snapshot.missing, groups, noteId: note?.id ?? null,
+      approved: Boolean(note?.approved_at), method: note?.method };
   });
 
   app.post('/api/checks', async () => workflow.check(true));

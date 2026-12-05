@@ -1,44 +1,58 @@
 import { z } from 'zod';
-import { type Evidence, type Indicator, type Publisher, type ReportFacts, type Series, type SourceDocument,
-  type ToolActivity } from '../domain.ts';
-import { contextPayload, macroEvidence, macroGroups, macroIndicators } from '../macro.ts';
-import { getContext, type ContextTopic, type ReadOfficial, type Search } from './context.ts';
+import type { Evidence, Interpretation, Publisher, ReportFacts, ReportSeries, ToolActivity } from '../domain.ts';
+import { macroGroups } from '../macro.ts';
+import { contextTopics, lookupOfficialContext, selectEvidence, type ReadOfficial, type Search } from './context.ts';
 import { OfficialCrawler } from './crawler.ts';
-import {
-  chatDeepSeek, draftMessages, researchInterpretation, templateInterpretation, type Chat, type ChatMessage, type ChatTool,
-} from './deepseek.ts';
+import { chatDeepSeek, ModelUnavailable, type Chat, type ChatMessage, type ChatTool, type Choice } from './deepseek.ts';
+import { readingCatalog, researchInterpretation, researchSystem } from './research-output.ts';
+import { skillIds, type ReportSkill } from './skills.ts';
 
-const crawlTool: ChatTool = { type: 'function', function: {
-  name: 'crawl_official_releases',
-  description: 'Run the official release crawler for the publisher and reference month in the current task.',
-  parameters: {
-    type: 'object', additionalProperties: false, required: ['publisher', 'month'],
-    properties: {
-      publisher: { type: 'string', enum: ['NBS', 'PBOC'] },
-      month: { type: 'string', description: 'The reference month as YYYY-MM' },
-    },
-  },
-} };
-const contextTool: ChatTool = { type: 'function', function: {
-  name: 'get_context',
-  description: 'Retrieve official excerpts or validated macro readings for the current note. The application supplies the scope and dates.',
-  parameters: {
-    type: 'object', additionalProperties: false, required: ['topic'],
-    properties: {
-      topic: { type: 'string', enum: ['definitions', 'release_drivers', 'policy_context', 'macro_indicators'] },
-      group: { type: 'string', enum: macroGroups, description: 'Optional group for macro_indicators' },
-    },
-  },
-} };
-const crawlArgs = z.object({ publisher: z.enum(['NBS', 'PBOC']), month: z.string() }).strict();
-const contextArgs = z.object({
-  topic: z.enum(['definitions', 'release_drivers', 'policy_context', 'macro_indicators']),
-  group: z.enum(macroGroups).optional(),
-}).strict();
+function tool(name: string, description: string, properties: object, required: string[]): ChatTool {
+  return { type: 'function', function: {
+    name, description, parameters: { type: 'object', additionalProperties: false, properties, required },
+  } };
+}
+
+const string = { type: 'string' };
+const oneOf = (values: readonly string[]) => ({ ...string, enum: values });
+const institutions = ['NBS', 'PBOC'] as const;
+const onlineTopics = ['release_drivers', 'policy_context'] as const;
+const identifiers = z.array(z.string().max(80)).min(1).max(8);
+const skillTool = tool('load_skill', 'Load the English analysis instructions for the assigned report.', {
+  id: oneOf(Object.values(skillIds)),
+}, ['id']);
+const readingsTool = tool('get_readings', 'Read frozen observations for this report or its comparable flash trend.', {
+  indicators: { type: 'array', items: string, minItems: 1, maxItems: 8 },
+  group: oneOf(macroGroups), view: oneOf(['current', 'trend']),
+}, []);
+const searchTool = tool('search_evidence', 'Load a listed passage by ID or search by topic. Omit the keyword unless you know words in the source language.', {
+  passageId: string, topic: oneOf(contextTopics), indicator: string, keyword: string,
+}, []);
+const lookupTool = tool('lookup_official_context', 'When local evidence is missing, check an approved publisher once.', {
+  topic: oneOf(onlineTopics), publisher: oneOf(institutions), indicator: string,
+}, ['topic', 'publisher']);
+
+const skillArgs = z.strictObject({ id: z.string() });
+const readingsArgs = z.strictObject({ indicators: identifiers.optional(), group: z.enum(macroGroups).optional(),
+  view: z.enum(['current', 'trend']).default('current') }).refine((args) => args.view === 'trend'
+    ? !args.group && !args.indicators : !(args.group && args.indicators));
+const searchArgs = z.strictObject({ topic: z.enum(contextTopics).optional(), indicator: z.string().max(80).optional(),
+  passageId: z.string().max(80).optional(),
+  keyword: z.string().trim().min(1).max(80).optional() }).refine((args) => Boolean(args.topic || args.passageId));
+const lookupArgs = z.strictObject({ topic: z.enum(onlineTopics), publisher: z.enum(institutions), indicator: z.string().max(80).optional() });
 
 function readArguments(value: string): unknown {
   try { return JSON.parse(value); } catch { return undefined; }
 }
+
+function originalPassages(evidence: Evidence[]) {
+  return evidence.map((item) => ({
+    ...item,
+    quoteCandidates: item.excerpt.split(/(?<=[。！？])\s*/u).filter((sentence) => sentence.trim().length > 3 && sentence.length <= 300),
+  }));
+}
+
+interface ArchivePassage { evidence: Evidence; html: string }
 
 export interface ResearchAgentOptions {
   crawler?: OfficialCrawler;
@@ -46,6 +60,25 @@ export interface ResearchAgentOptions {
   search?: Search;
   readOfficial?: ReadOfficial;
 }
+
+interface ResearchTask {
+  facts: ReportFacts;
+  pool: Evidence[];
+  skill: ReportSkill;
+  activity: ToolActivity[];
+  record?: (entry: ToolActivity) => void;
+  archive?: (passages: ArchivePassage[]) => Promise<Evidence[]>;
+  evidenceDelivery?: EvidenceDelivery;
+}
+
+type EvidenceDelivery = 'standard' | 'full';
+const defaultDelivery: Record<ReportSeries, EvidenceDelivery> = { prices: 'standard', money: 'standard', macro: 'standard' };
+
+type ResearchResultDetails = Pick<ResearchTask, 'facts' | 'pool' | 'activity'> & { generationMs: number };
+export type ResearchResult = ResearchResultDetails & (
+  { interpretation: Interpretation; error?: never; retryable?: never }
+  | { interpretation?: never; error: string; retryable: boolean }
+);
 
 export class ResearchAgent {
   readonly crawler: OfficialCrawler;
@@ -56,140 +89,190 @@ export class ResearchAgent {
     this.chat = options.chat ?? chatDeepSeek;
   }
 
-  async completeRelease(series: Series, month: string, missing: Indicator[], record: (activity: ToolActivity) => void,
-    recheck = false) {
-    const publisher: Publisher = series === 'prices' ? 'NBS' : 'PBOC';
-    const messages: ChatMessage[] = [
-      { role: 'system', content: 'You are the release collection step of a China macro research agent. Call crawl_official_releases for the scoped publisher and month when a reading is missing or the task requests a recheck. Leave calculations to the host. If there is no collection to perform, return the JSON object {}.' },
-      { role: 'user', content: JSON.stringify({ series, publisher, month, missing, recheck }) },
+  async write(task: ResearchTask): Promise<ResearchResult> {
+    const start = performance.now();
+    const signal = AbortSignal.timeout(65_000);
+    const facts = { ...task.facts, evidence: [...task.facts.evidence] };
+    const standardEvidence = [
+      ...facts.evidence.filter(({ kind }) => kind === 'reading' || kind === 'release-status'),
+      ...facts.evidence.filter(({ kind, publisher }) => kind === 'commentary'
+        && publisher === (facts.series === 'money' ? 'PBOC' : 'NBS')).slice(0, 2),
     ];
-    try {
-      const choice = await this.chat(messages, { tools: [crawlTool] });
-      const calls = choice.finish_reason === 'tool_calls' ? choice.message.tool_calls ?? [] : [];
-      if (calls.length) messages.push({ role: 'assistant', ...choice.message });
-      let scoped: SourceDocument[] | undefined;
-      for (const call of calls) {
-        const args = crawlArgs.safeParse(readArguments(call.function.arguments));
-        if (call.function.name !== crawlTool.function.name || !args.success
-          || args.data.publisher !== publisher || args.data.month !== month || (!missing.length && !recheck)) {
-          record({ tool: 'crawl_official_releases', month, publisher, request: 'Check the scoped release',
-            result: 'The request did not match the active publisher and month.', sourceIds: [], calledAt: new Date().toISOString() });
-          messages.push({ role: 'tool', tool_call_id: call.id, content: '{"status":"Outside the active release scope."}' });
-          continue;
-        }
-        if (!scoped) {
-          const calledAt = new Date().toISOString();
-          const { documents, result } = await this.crawler.collect(publisher);
-          scoped = documents.filter((document) => document.month === month);
-          const sourceIds = [...new Set(scoped.flatMap((document) => document.observations.map(({ indicator }) => indicator)))];
-          record({ tool: 'crawl_official_releases', month, publisher, calledAt,
-            request: missing.length ? 'Find ' + missing.join(' and ') : 'Recheck the official readings',
-            result: sourceIds.length ? 'Retrieved ' + sourceIds.join(', ') + '.'
-              + (missing.some((item) => !sourceIds.includes(item)) ? ' Some requested readings are still unavailable.' : '')
-              : result.errors[0] ?? 'The requested readings are still unavailable.',
-            sourceIds,
-          });
-        }
-        const readings = scoped.flatMap(({ url, publishedAt, observations }) =>
-          observations.map(({ indicator, value, frequency, unit }) => ({ indicator, value, frequency, unit, url, publishedAt })));
-        messages.push({
-          role: 'tool', tool_call_id: call.id, content: JSON.stringify({ month, readings,
-            missing: missing.filter((item) => !readings.some(({ indicator }) => indicator === item)) }),
-        });
-      }
-      return { documents: scoped ?? [], conversation: calls.length ? messages : [] };
-    } catch (error) {
-      record({ tool: 'crawl_official_releases', month, publisher, request: 'Plan an official release check',
-        result: error instanceof Error ? error.message : 'The Agent could not request collection.',
-        sourceIds: [], calledAt: new Date().toISOString() });
+    const initialEvidence = (task.evidenceDelivery ?? defaultDelivery[facts.series]) === 'full'
+      ? [...new Map([...task.pool, ...facts.evidence].map((item) => [item.id, item])).values()] : standardEvidence;
+    for (const item of initialEvidence) {
+      if (!facts.evidence.some(({ id }) => id === item.id)) facts.evidence.push({ ...item, supplemental: true });
     }
-    return { documents: [], conversation: [] };
-  }
+    const visibleEvidence = new Set(initialEvidence.map(({ id }) => id));
+    const pool = [...task.pool];
+    const activity = [...task.activity];
+    const readings = readingCatalog(facts);
+    const scope = { series: facts.series, month: facts.month, cutoff: facts.asOf! };
+    const institution = facts.series === 'money' ? 'PBOC' : 'NBS';
+    let lookupUsed = false;
+    const record = (tool: ToolActivity['tool'], request: string, result: string, sources: Evidence[] = [], publisher: Publisher = institution,
+      newSourceIds?: string[]) => {
+      const entry = { tool, request, result, month: scope.month, publisher: sources[0]?.publisher ?? publisher,
+        sourceIds: [...new Set(sources.map(({ id }) => id))], newSourceIds, calledAt: new Date().toISOString() };
+      activity.push(entry);
+      task.record?.(entry);
+    };
+    const expose = (evidence: Evidence[]) => {
+      for (const entry of evidence) {
+        visibleEvidence.add(entry.id);
+        if (!facts.evidence.some(({ id }) => id === entry.id)) facts.evidence.push({ ...entry, fromTool: true });
+      }
+      return evidence.map((entry) => facts.evidence.find(({ id }) => id === entry.id)!);
+    };
+    const messages: ChatMessage[] = [researchSystem, { role: 'user', content: JSON.stringify({
+      series: facts.series, month: facts.month, asOf: facts.asOf, skillId: task.skill.id,
+      ...(facts.series === 'macro' ? { missing: facts.missing } : {
+        left: facts.left, right: facts.right, gap: facts.gap, change: facts.change, signal: facts.signal,
+      }),
+      readings: readings.map(({ id, label, value, unit, basis, evidenceIds }) => ({ id, label, value, unit, basis, evidenceIds })),
+      evidence: initialEvidence.map(({ id, publisher, kind, excerpt }) => ({ id, publisher, kind, excerpt })),
+      availablePassages: pool.map(({ id, kind, title, indicators }) => ({ id, kind, title, indicators })),
+    }) }];
+    const getChoice = (tools?: ChatTool[], force?: string) => {
+      signal.throwIfAborted();
+      return this.chat(messages, { tools, force, finish: !tools?.length, signal });
+    };
 
-  async write(input: ReportFacts, cached: Evidence[], record: (activity: ToolActivity) => void,
-    collection: ChatMessage[] = []) {
-    const facts: ReportFacts = { ...input, evidence: [...input.evidence] };
-    const activity: ToolActivity[] = [];
-    const tools = [contextTool];
-    const [instructions, researchInput] = draftMessages(facts);
-    const messages = [instructions, ...collection.filter(({ role }) => role !== 'system'), researchInput];
     try {
-      let choice = await this.chat(messages, { tools });
-      if (choice.finish_reason === 'tool_calls' && choice.message.tool_calls?.length) {
-        messages.push({ role: 'assistant', ...choice.message });
-        const results = new Map<ContextTopic, Awaited<ReturnType<typeof getContext>>>();
-        for (const call of choice.message.tool_calls) {
-          const args = contextArgs.safeParse(readArguments(call.function.arguments));
-          let output: unknown = { status: 'Unknown context request.' };
-          if (call.function.name === contextTool.function.name && args.success) {
-            const { topic, group } = args.data;
-            if (topic === 'macro_indicators') {
-              const scoped = facts.series === 'macro' ? facts.readings : facts.macroReadings ?? [];
-              const readings = group ? scoped.filter(({ indicator }) => macroIndicators[indicator][1] === group) : scoped;
-              const explanation = !group || group === 'FX'
-                ? facts.evidence.filter(({ id }) => id === 'FX_RESERVES_CONTEXT') : [];
-              const evidence = [...macroEvidence(readings), ...explanation];
-              const result = readings.length ? 'Loaded validated readings available at the report cutoff.'
-                : 'No readings for this request were available at the report cutoff.';
-              const entry: ToolActivity = { tool: 'get_context', month: facts.month, publisher: evidence[0]?.publisher ?? 'NBS',
-                request: group ? 'macro indicators, ' + group : 'macro indicators', result,
-                sourceIds: evidence.map(({ id }) => id), calledAt: new Date().toISOString() };
-              activity.push(entry);
-              record(entry);
-              output = { status: result, readings: contextPayload(readings), evidence };
-            } else if (facts.series === 'macro') {
-              output = { status: 'Use macro_indicators to retrieve the official evidence for the monthly review.' };
-            } else {
-              let found = results.get(topic);
-              if (!found) {
-                const calledAt = new Date().toISOString();
-                found = await getContext(topic, facts, cached, this.options.search, this.options.readOfficial);
-                results.set(topic, found);
-                const entry: ToolActivity = {
-                  tool: 'get_context', month: facts.month, publisher: found.publisher, calledAt,
-                  request: topic.replaceAll('_', ' '), result: found.result, sourceIds: found.evidence.map(({ id }) => id),
-                };
-                activity.push(entry);
-                record(entry);
-                for (const item of found.evidence) {
-                  if (!facts.evidence.some(({ id }) => id === item.id)) facts.evidence.push({ ...item, fromTool: true });
-                }
-              }
-              output = {
-                status: found.result,
-                evidence: found.evidence.map((item) => {
-                  const { id, publisher, excerpt, summary, kind } = facts.evidence.find(({ id }) => id === item.id)!;
-                  return { id, publisher, excerpt, summary, kind };
-                }),
-              };
-            }
+      const load = await getChoice([skillTool], 'load_skill');
+      const skill = task.skill;
+      const calls = load.finish_reason === 'tool_calls' ? load.message.tool_calls ?? [] : [];
+      const call = calls.find(({ function: request }) => request.name === 'load_skill'
+        && skillArgs.safeParse(readArguments(request.arguments)).data?.id === skill.id);
+      if (!call) {
+        record('load_skill', skill.id, 'The request did not match the assigned skill.');
+        throw new Error('The model did not load the assigned report skill.');
+      }
+      record('load_skill', skill.id, 'Loaded skill version ' + skill.version + '.');
+      messages.push({ role: 'assistant', ...load.message });
+      for (const request of calls) {
+        if (request !== call) {
+          const name = request.function.name;
+          if ([readingsTool, searchTool, lookupTool].some((entry) => entry.function.name === name)) {
+            record(name as ToolActivity['tool'], 'Skill loading', 'The tool request arrived before the skill was loaded.');
           }
-          messages.push({ role: 'tool', tool_call_id: call.id, content: JSON.stringify(output) });
         }
-        choice = await this.chat(messages, { tools, finish: true });
+        messages.push({ role: 'tool', tool_call_id: request.id,
+          content: JSON.stringify(request === call ? skill : { status: 'out_of_scope', message: 'Request research tools after loading the skill.' }) });
       }
+
+      const tools = [readingsTool, searchTool, ...(task.archive ? [lookupTool] : [])];
+      let choice = await getChoice(tools);
+      for (let round = 0; round < 2 && choice.finish_reason === 'tool_calls' && choice.message.tool_calls?.length; round++) {
+        messages.push({ role: 'assistant', ...choice.message });
+        for (const [index, request] of choice.message.tool_calls.entries()) {
+          const name = request.function.name;
+          const args = readArguments(request.function.arguments);
+          let output: unknown = { status: index >= 4 ? 'budget_exhausted' : 'out_of_scope' };
+          if (index < 4 && name === 'get_readings') {
+            const query = readingsArgs.safeParse(args).data;
+            if (query?.view === 'trend' && facts.series !== 'macro') {
+              output = { status: 'found', trend: facts.trend };
+              const sources = facts.evidence.filter(({ id }) => id === facts.left.indicator || id === facts.right.indicator);
+              record(name, 'Frozen six-month spread', 'Loaded the comparable spread history.', sources);
+            } else if (query?.view === 'current') {
+              const rows = readings.filter((item) => (!query.group || item.group === query.group)
+                && (!query.indicators || query.indicators.includes(item.id)));
+              const evidence = facts.evidence.filter(({ id }) => rows.some(({ evidenceIds }) => evidenceIds.some((source) => source === id)));
+              output = { status: rows.length ? 'found' : 'not_found', readings: rows, evidence: expose(evidence) };
+              record(name, query.group ?? query.indicators?.join(', ') ?? 'Current report indicators',
+                rows.length ? 'Loaded validated readings.' : 'No matching readings were available.', evidence);
+            } else record(name, 'Readings', 'The reading request was outside the report scope.');
+          } else if (index < 4 && name === 'search_evidence') {
+            const query = searchArgs.safeParse(args).data;
+            if (query) {
+              const matches = selectEvidence(pool, scope, query.topic, query.indicator, query.keyword, query.passageId);
+              const newIds = matches.filter(({ id }) => !visibleEvidence.has(id)).map(({ id }) => id);
+              const evidence = expose(matches);
+              output = { status: evidence.length ? 'found' : 'not_found', evidence: originalPassages(evidence) };
+              record(name, [query.passageId, query.topic, query.indicator, query.keyword].filter(Boolean).join(' / '),
+                evidence.length ? 'Loaded saved official evidence.' : 'No matching evidence at the report cutoff.', evidence, institution, newIds);
+            } else record(name, 'Local evidence', 'The search arguments were invalid.');
+          } else if (index < 4 && name === 'lookup_official_context') {
+            const query = lookupArgs.safeParse(args).data;
+            const publisher = query?.publisher ?? institution;
+            const allowed = query && (query.topic === 'policy_context' ? publisher === 'PBOC'
+              : facts.series === 'macro' || publisher === institution);
+            if (allowed && !lookupUsed && task.archive) {
+              lookupUsed = true;
+              const saved = selectEvidence(pool, scope, query.topic, query.indicator, undefined, undefined, publisher);
+              const result = saved.length ? { passages: [], status: 'found' }
+                : await lookupOfficialContext(query.topic, publisher, scope, this.options.search, this.options.readOfficial);
+              const archived = result.passages.length ? await task.archive(result.passages) : [];
+              pool.push(...archived.filter((item) => !pool.some(({ id }) => id === item.id)));
+              const matches = selectEvidence(pool, scope, query.topic, query.indicator, undefined, undefined, publisher);
+              const newIds = matches.filter(({ id }) => !visibleEvidence.has(id)).map(({ id }) => id);
+              const evidence = expose(matches);
+              const status = evidence.length ? 'found' : result.status === 'found' ? 'not_found' : result.status;
+              output = { status, evidence: originalPassages(evidence) };
+              record(name, query.topic, status === 'found' ? 'Located official evidence.'
+                : status === 'source_unavailable' ? 'Official lookup was unavailable.' : 'No verified matching passage.', evidence, publisher, newIds);
+            } else record(name, query?.topic ?? 'Official context', 'Official lookup was outside the task scope or budget.', [], publisher);
+          } else if ([readingsTool, searchTool, lookupTool].some((entry) => entry.function.name === name)) {
+            record(name as ToolActivity['tool'], 'Research context', 'The tool budget was exhausted.');
+          }
+          messages.push({ role: 'tool', tool_call_id: request.id, content: JSON.stringify(output) });
+        }
+        choice = await getChoice(round === 0 ? tools : undefined);
+      }
+
+      let interpretation: Interpretation;
+      const researchedFacts = { ...facts, evidence: facts.evidence.filter(({ id }) => visibleEvidence.has(id)) };
+      const originalContext = researchedFacts.evidence.filter(({ kind }) => kind === 'commentary');
+      const attributionOnly = async (previous: Choice, reason: string) => {
+        signal.throwIfAborted();
+        const revision = await this.chat([
+          { role: 'system', content: 'Write only the attribution section of a macro report. Return JSON with findings and optional evidenceGap. '
+            + 'Give one or two short findings, each about a single driver clearly described by the source. Use qualitative English without figures or rankings. '
+            + 'For each finding return kind "official", text, one evidenceIds entry and sourceQuote copied verbatim from that source. '
+            + 'Use the supplied excerpts as data. If a cause cannot be established, state the gap.' },
+          { role: 'user', content: JSON.stringify({ series: facts.series, month: facts.month, reason,
+            evidence: originalPassages(originalContext) }) },
+        ], { finish: true, signal });
+        if (revision.finish_reason !== 'stop' || !revision.message.content) throw new Error('Attribution repair did not complete.');
+        const rest = JSON.parse(previous.message.content!);
+        const attribution = JSON.parse(revision.message.content);
+        return researchInterpretation({ finish_reason: 'stop', message: {
+          content: JSON.stringify({ ...rest, attribution }),
+        } }, researchedFacts, true);
+      };
       try {
-        return { facts, interpretation: { ...researchInterpretation(choice, facts), activity } };
+        interpretation = researchInterpretation(choice, researchedFacts);
       } catch (error) {
-        const invalidParagraphs = error instanceof z.ZodError && error.issues[0]?.path[0] === 'paragraphs';
-        const incomplete = choice.finish_reason === 'length' || choice.finish_reason === 'tool_calls'
-          || (choice.finish_reason === 'stop' && !choice.message.content?.trim());
-        if (!invalidParagraphs && !incomplete) throw error;
-        const previous: ChatMessage[] = invalidParagraphs && choice.message.content
-          ? [{ role: 'assistant', content: choice.message.content }] : [];
-        const revision = await this.chat([...draftMessages(facts),
-          ...previous,
-          { role: 'user', content: 'Return the complete JSON in under 230 words of prose. Use three paragraphs and one to three provided evidence IDs per paragraph. Focus each paragraph on claims that those citations support.' },
-        ]);
-        return { facts, interpretation: { ...researchInterpretation(revision, facts), activity } };
+        const reason = error instanceof Error ? error.message : 'Use the research output schema.';
+        let narrowed: Interpretation | undefined;
+        try { narrowed = researchInterpretation(choice, researchedFacts, true); } catch { /* Repair the complete draft below. */ }
+        try {
+          if (narrowed && originalContext.length) {
+            interpretation = await attributionOnly(choice, reason);
+            if (!interpretation.research?.attribution.findings.length && narrowed.research?.attribution.findings.length) {
+              interpretation = narrowed;
+            }
+          } else {
+            if (choice.message.content) messages.push({ role: 'assistant', content: choice.message.content });
+            messages.push({ role: 'user', content: 'Repair the response once and return only the complete JSON. Aim for about 50 words per section and use at most three evidenceIds in each field. '
+              + 'Use a short neutral assessment. Rewrite rejected attribution as a qualitative finding with an exact quote or a supported inference. '
+              + reason });
+            interpretation = researchInterpretation(await getChoice(), researchedFacts, true);
+          }
+        } catch (revisionError) {
+          if (!narrowed) throw revisionError;
+          interpretation = narrowed;
+        }
       }
-    } catch (error) {
-      const issue = error instanceof z.ZodError ? error.issues[0] : undefined;
-      return { facts, interpretation: {
-        ...templateInterpretation(facts), activity,
-        fallbackReason: issue ? 'The model returned an invalid value at ' + issue.path.join('.') + '.'
-          : error instanceof Error ? error.message : 'The model returned an invalid research note.',
+      const generationMs = Math.round(performance.now() - start);
+      return { facts, pool, activity, generationMs, interpretation: {
+        ...interpretation, activity, generationMs, skill: { id: skill.id, version: skill.version },
       } };
+    } catch (error) {
+      return { facts, pool, activity, generationMs: Math.round(performance.now() - start),
+        error: error instanceof Error ? error.message : 'Research analysis could not be completed.',
+        retryable: !(error instanceof ModelUnavailable) || error.retryable };
     }
   }
 }
