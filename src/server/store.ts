@@ -314,8 +314,8 @@ export class Store {
       const { rows: [current] } = await client.query<VersionRow>(`
         SELECT * FROM note_versions WHERE note_id = $1 ORDER BY number DESC LIMIT 1
       `, [noteId]);
-      if (!current || current.id !== versionId || current.revision !== revision || current.approved_at) {
-        throw new WorkflowError(409, 'This draft has changed. Reopen the latest version and review it again.');
+      if (!current || current.id !== versionId || current.revision !== revision) {
+        throw new WorkflowError(409, 'This report has changed. Reopen the latest version and try again.');
       }
       if (paragraphs) {
         if (current.interpretation.method === 'Data version') throw new WorkflowError(409, 'This version only contains verified data.');
@@ -331,6 +331,7 @@ export class Store {
         await client.query('UPDATE note_versions SET interpretation = $1, revision = revision + 1 WHERE id = $2',
           [interpretation, versionId]);
       } else {
+        if (current.approved_at) throw new WorkflowError(409, 'This version is already approved.');
         await client.query('UPDATE note_versions SET approved_at = now() WHERE id = $1', [versionId]);
       }
     });

@@ -2,14 +2,73 @@ import assert from 'node:assert/strict';
 import { mkdir, readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { test } from 'node:test';
-import { chromium } from 'playwright';
+import { chromium, type Browser, type Page } from 'playwright';
 import { strFromU8, unzipSync } from 'fflate';
+import type { NoteDetail } from '../src/domain.ts';
 import { createApp } from '../src/server/app.ts';
 import { ResearchAgent } from '../src/server/agent.ts';
 import { loadReplay } from '../src/server/sources.ts';
 import { Store } from '../src/server/store.ts';
 import { ingest } from '../src/server/workflow.ts';
 import { cleanTestDatabase } from './test-database.ts';
+
+async function verifyApprovedEdit(page: Page, browser: Browser, origin: string, noteId: number, capture?: string) {
+  const endpoint = origin + '/api/notes/' + noteId;
+  const before: NoteDetail = await (await page.request.get(endpoint)).json();
+  assert.ok(before.current.approvedAt);
+  const revised = 'Reviewed again after approval using the official price releases.';
+  const stale = await browser.newPage();
+  async function openApprovedPrice(window: Page) {
+    await window.getByRole('button', { name: 'Historical replay', exact: true }).click();
+    const row = window.getByRole('row').filter({ hasText: 'China Price Flash' }).filter({ hasText: 'October 2026' });
+    await row.getByRole('button', { name: 'Open note' }).click();
+    await window.locator('.research-actions').getByText('Approved', { exact: true }).waitFor();
+  }
+  async function edit(window: Page, text: string) {
+    await window.getByText('Review actions', { exact: true }).click();
+    assert.equal(await window.getByRole('button', { name: 'Approve version' }).count(), 0);
+    await window.getByRole('button', { name: 'Edit interpretation' }).click();
+    await window.getByRole('textbox', { name: 'Interpretation paragraph 1' }).fill(text);
+  }
+  try {
+    await stale.goto(origin);
+    await openApprovedPrice(stale);
+    await edit(stale, 'This edit was based on the previous report text.');
+    await edit(page, revised);
+    await page.getByRole('button', { name: 'Save changes' }).click();
+    await page.getByText(revised, { exact: true }).waitFor();
+    await stale.getByRole('button', { name: 'Save changes' }).click();
+    await stale.getByRole('alert').filter({ hasText: 'This report has changed. Reopen the latest version and try again.' }).waitFor();
+
+    await page.reload();
+    await openApprovedPrice(page);
+    await page.getByText(revised, { exact: true }).waitFor();
+    const after: NoteDetail = await (await page.request.get(endpoint)).json();
+    assert.equal(after.id, before.id);
+    assert.equal(after.current.id, before.current.id);
+    assert.equal(after.current.revision, before.current.revision + 1);
+    assert.equal(after.current.approvedAt, before.current.approvedAt);
+    assert.deepEqual(after.current.facts, before.current.facts);
+    assert.deepEqual(after.history, before.history);
+
+    const pendingZip = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download Markdown' }).click();
+    const archive = unzipSync(new Uint8Array(await readFile((await (await pendingZip).path())!)));
+    const markdown = strFromU8(archive[Object.keys(archive).find((file) => file.endsWith('.md'))!]);
+    assert.match(markdown, / · Approved\n/);
+    assert.ok(markdown.includes(revised));
+
+    await stale.goto(origin + '/print/' + noteId + '/' + after.current.id);
+    await stale.locator('[data-print-ready="true"]').waitFor();
+    await stale.getByText(revised, { exact: false }).waitFor();
+    assert.match(await stale.locator('.print-approval').first().innerText(), /Approved/);
+    const pendingPdf = page.waitForEvent('download');
+    await page.getByRole('button', { name: 'Download PDF' }).click();
+    const pdf = await pendingPdf;
+    assert.equal((await readFile((await pdf.path())!)).subarray(0, 5).toString(), '%PDF-');
+    if (capture) await pdf.saveAs(join(capture, 'october-approved-edit.pdf'));
+  } finally { await stale.close(); }
+}
 
 test('downloads October flashes and the monthly review as soon as their inputs are ready', { timeout: 90_000 }, async (context) => {
   const databaseUrl = await cleanTestDatabase();
@@ -97,6 +156,7 @@ test('downloads October flashes and the monthly review as soon as their inputs a
         await page.getByText('Review actions', { exact: true }).click();
         await page.getByRole('button', { name: 'Approve version' }).click();
         await page.getByText('Approved', { exact: true }).waitFor();
+        await verifyApprovedEdit(page, browser, origin, data.noteId, capture);
       }
       await page.getByRole('button', { name: 'Release monitor', exact: true }).last().click();
       await row.getByText(label === 'China Price Flash' ? 'Approved' : 'Research ready', { exact: true }).waitFor();

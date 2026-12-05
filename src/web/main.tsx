@@ -345,7 +345,8 @@ function Review({ note, setNote, onBack, onChange }: {
   const excerptLanguage = source && /\p{Script=Han}/u.test(source.excerpt) ? 'zh-CN' : 'en';
   const revised = source && evidenceRevisionDate(source);
   const currentVersion = note.history[0].id === current.id;
-  const canEdit = !current.approvedAt && currentVersion;
+  const canEdit = currentVersion && !dataOnly;
+  const canApprove = currentVersion && !current.approvedAt;
   const dirty = JSON.stringify(paragraphs) !== JSON.stringify(interpretation.paragraphs);
   useEffect(() => {
     if (selection.quote) quoteView.current?.scrollIntoView({ block: 'nearest' });
@@ -481,19 +482,19 @@ function Review({ note, setNote, onBack, onChange }: {
             {historyLimit < note.history.length && <button type="button" className="text-button"
               onClick={() => setHistoryLimit(historyLimit + 3)}>Show earlier publications</button>}
           </details>}
-          {canEdit && <details className="review-controls" open={editing || undefined}>
-          <summary>Review actions</summary>
-          <div className="action-row review-actions">
-            {canEdit && (editing ? <>
-              <button className="button primary" disabled={!dirty || saving} onClick={() => void update(false)}>Save changes</button>
-              <button className="button secondary" disabled={saving}
-                onClick={() => { setParagraphs(interpretation.paragraphs); setEditing(false); }}>Cancel</button>
-            </> : <>
-              {!dataOnly && <button className="button secondary" onClick={() => setEditing(true)}>Edit interpretation</button>}
-              <button className="button secondary" disabled={saving} onClick={() => void update(true)}><Check size={17} /> Approve version</button>
-            </>)}
-          </div>
-          {dirty && <p className="muted">Downloads use the saved version.</p>}
+          {(canEdit || canApprove) && <details className="review-controls" open={editing || undefined}>
+            <summary>Review actions</summary>
+            <div className="action-row review-actions">
+              {editing ? <>
+                <button className="button primary" disabled={!dirty || saving} onClick={() => void update(false)}>Save changes</button>
+                <button className="button secondary" disabled={saving}
+                  onClick={() => { setParagraphs(interpretation.paragraphs); setEditing(false); }}>Cancel</button>
+              </> : <>
+                {canEdit && <button className="button secondary" disabled={saving} onClick={() => setEditing(true)}>Edit interpretation</button>}
+                {canApprove && <button className="button secondary" disabled={saving} onClick={() => void update(true)}><Check size={17} /> Approve version</button>}
+              </>}
+            </div>
+            {dirty && <p className="muted">Downloads use the saved version.</p>}
           </details>}
         </section>
       </section>
