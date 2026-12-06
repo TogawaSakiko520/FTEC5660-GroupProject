@@ -54,8 +54,18 @@ const reportDescriptions = {
     action: 'Open monthly review' },
 } satisfies Record<ReportSeries, { category: string; purpose: string; action: string }>;
 
+class ServerUnavailable extends Error {
+  constructor() {
+    super('Cannot reach the local Macro Flash server. Run npm start in the project folder.');
+  }
+}
+
+function fetchLocal(path: string, options?: RequestInit) {
+  return fetch(path, options).catch(() => { throw new ServerUnavailable(); });
+}
+
 async function api<T>(path: string, request: { method?: string; body?: unknown } = {}): Promise<T> {
-  const result = await fetch(path, {
+  const result = await fetchLocal(path, {
     method: request.method,
     headers: request.body === undefined ? undefined : { 'content-type': 'application/json' },
     body: request.body === undefined ? undefined : JSON.stringify(request.body),
@@ -317,8 +327,9 @@ function ReportOverview({ mode, month, rows, macro, ready, openNote }: {
   </div>;
 }
 
-function Review({ note, setNote, onBack, onChange }: {
+function Review({ note, setNote, onBack, onChange, onDisconnect }: {
   note: NoteDetail; setNote: (note: NoteDetail) => void; onBack: () => void; onChange: () => Promise<void>;
+  onDisconnect: (error: ServerUnavailable) => void;
 }) {
   const { current } = note;
   const { facts, interpretation } = current;
@@ -362,11 +373,16 @@ function Review({ note, setNote, onBack, onChange }: {
     return () => { active = false; clearInterval(timer); };
   }, [note.id, current.id, current.analysisState, dataOnly, setNote]);
 
+  function showError(error: unknown) {
+    if (error instanceof ServerUnavailable) onDisconnect(error);
+    else setMessage((error as Error).message);
+  }
+
   async function openVersion(id: number) {
     try {
       const next = await api<NoteDetail>('/api/notes/' + note.id + '?versionId=' + id);
       setNote(next);
-    } catch (error) { setMessage((error as Error).message); }
+    } catch (error) { showError(error); }
   }
 
   async function update(approve: boolean) {
@@ -379,7 +395,7 @@ function Review({ note, setNote, onBack, onChange }: {
       });
       setNote(next);
       await onChange();
-    } catch (error) { setMessage((error as Error).message); }
+    } catch (error) { showError(error); }
     finally { setSaving(false); }
   }
 
@@ -387,7 +403,7 @@ function Review({ note, setNote, onBack, onChange }: {
     setExporting(format);
     setMessage('');
     try {
-      const response = await fetch('/api/notes/' + note.id + '/export?versionId=' + current.id
+      const response = await fetchLocal('/api/notes/' + note.id + '/export?versionId=' + current.id
         + '&revision=' + current.revision + '&format=' + format);
       if (!response.ok) throw new Error((await response.json()).error);
       const url = URL.createObjectURL(await response.blob());
@@ -396,7 +412,7 @@ function Review({ note, setNote, onBack, onChange }: {
       link.download = /filename="([^"]+)"/.exec(response.headers.get('content-disposition') ?? '')?.[1] ?? 'flash-note';
       link.click();
       setTimeout(() => URL.revokeObjectURL(url), 1_000);
-    } catch (error) { setMessage((error as Error).message); }
+    } catch (error) { showError(error); }
     finally { setExporting(''); }
   }
 
@@ -537,7 +553,7 @@ function Review({ note, setNote, onBack, onChange }: {
 interface ReplayLoad {
   data?: SavedReplay;
   loading?: boolean;
-  error?: string;
+  error?: Error;
 }
 
 function App() {
@@ -548,6 +564,8 @@ function App() {
   const [note, setNote] = useState<NoteDetail | null>(null);
   const [pending, setPending] = useState('');
   const [message, setMessage] = useState('');
+  const [loadError, setLoadError] = useState<Error | null>(null);
+  const disconnected = loadError instanceof ServerUnavailable;
   const [replayChoice, setReplayChoice] = useState('');
   const [liveChoice, setLiveChoice] = useState('');
   const [replays, setReplays] = useState<Record<string, ReplayLoad>>({});
@@ -567,20 +585,25 @@ function App() {
   const ready = mode === 'live' || Boolean(replayData?.loaded);
   const coverageKey = mode + ':' + reportMonth;
   const currentCoverage = coverage?.key === coverageKey ? coverage : undefined;
-  const watchingCheck = pending === 'check' || recent.checking;
+  const checking = !disconnected && (pending === 'check' || recent.checking);
 
   const load = useCallback(async () => {
-    const result = await api<RecentReleases>('/api/releases?mode=' + mode);
-    if (activeMode.current === mode) setRecent(result);
+    try {
+      const result = await api<RecentReleases>('/api/releases?mode=' + mode);
+      if (activeMode.current !== mode) return;
+      setRecent(result);
+      setLoadError(null);
+    } catch (error) {
+      if (activeMode.current === mode) setLoadError(error as Error);
+    }
   }, [mode]);
 
   useEffect(() => {
-    const refresh = () => void load().catch((error) => setMessage(error.message));
+    const refresh = () => void load();
     refresh();
-    if (mode === 'replay') return;
-    const refreshTimer = setInterval(refresh, watchingCheck ? 1_000 : 6_000);
+    const refreshTimer = setInterval(refresh, checking ? 1_000 : 6_000);
     return () => clearInterval(refreshTimer);
-  }, [load, mode, watchingCheck]);
+  }, [load, checking]);
 
   const loadReplayMonth = useCallback(async (month: string, force = false) => {
     if (!month || replayLoads.current.has(month)) return;
@@ -600,20 +623,24 @@ function App() {
       }
       setReplays((byMonth) => ({ ...byMonth, [month]: { data: saved } }));
     } catch (error) {
-      setReplays((saved) => ({ ...saved, [month]: { data: saved[month]?.data, error: (error as Error).message } }));
+      if (error instanceof ServerUnavailable) setLoadError(error);
+      setReplays((saved) => ({ ...saved, [month]: { data: saved[month]?.data, error: error as Error } }));
     } finally { replayLoads.current.delete(month); }
   }, []);
 
   useEffect(() => {
-    if (mode === 'replay' && replayMonth && !selectedReplay) void loadReplayMonth(replayMonth);
-  }, [mode, replayMonth, selectedReplay, loadReplayMonth]);
+    if (mode === 'replay' && replayMonth && !disconnected
+      && (!selectedReplay || selectedReplay.error instanceof ServerUnavailable)) void loadReplayMonth(replayMonth);
+  }, [mode, replayMonth, selectedReplay, loadReplayMonth, disconnected]);
 
   useEffect(() => {
     if (page !== 'releases' || !reportMonth || !ready) return;
     let active = true;
     void api<MacroView>('/api/macro?mode=' + mode + '&month=' + reportMonth)
       .then((snapshot) => { if (active) setCoverage({ key: coverageKey, snapshot }); })
-      .catch((failure) => { if (active) setCoverage({ key: coverageKey, error: failure.message }); });
+      .catch((failure) => {
+        if (active && !(failure instanceof ServerUnavailable)) setCoverage({ key: coverageKey, error: failure.message });
+      });
     return () => { active = false; };
   }, [page, mode, reportMonth, ready, coverageKey, recent, replayData]);
 
@@ -634,7 +661,7 @@ function App() {
     try {
       await api('/api/checks', { method: 'POST' });
       await load();
-    } catch (error) { setMessage((error as Error).message); }
+    } catch (error) { showError(error); }
     finally { setPending(''); }
   }
 
@@ -648,10 +675,14 @@ function App() {
     try {
       const detail = await api<NoteDetail>('/api/notes/' + id);
       if (navigation === noteNavigation.current) setNote(detail);
-    } catch (error) { if (navigation === noteNavigation.current) setMessage((error as Error).message); }
+    } catch (error) { if (navigation === noteNavigation.current) showError(error); }
   }
 
-  const checking = pending === 'check' || recent.checking;
+  function showError(error: unknown) {
+    if (error instanceof ServerUnavailable) setLoadError(error);
+    else setMessage((error as Error).message);
+  }
+
   return <div className="app">
     <aside className="sidebar">
       <div className="brand"><span className="brand-icon"><Activity size={24} /></span><div>Macro Flash <span>CHINA RESEARCH</span></div></div>
@@ -665,15 +696,17 @@ function App() {
       <div className="topbar"><span>Workspace <b>/</b> {note ? 'Research note' : page === 'releases' ? 'Release monitor' : 'Source status'}</span>
         <span className="timezone"><Clock3 size={15} /> China time (UTC+8)</span></div>
       <main className="workspace">
+        {loadError && <div className="notice" role="alert"><CircleAlert size={18} />
+          <span>{loadError.message} {disconnected && 'This page will reconnect automatically.'}</span></div>}
         {note ? <Review key={note.current.id + ':' + note.current.revision + ':' + note.current.approvedAt} note={note}
-          setNote={setNote} onBack={() => setNote(null)} onChange={load} />
+          setNote={setNote} onBack={() => setNote(null)} onChange={load} onDisconnect={setLoadError} />
           : <><header className="page-title">
             <div><h1>{page === 'releases' ? 'Release monitor' : 'Source status'}</h1>
               <p>{page === 'releases'
                 ? 'Track China macro releases and download English research packages.'
                 : 'Track official data collection by publisher.'}</p></div>
-            {mode === 'live' && <button className="button primary" disabled={checking} onClick={() => void runCheck()}>
-              <RefreshCw className={checking && !recent.analyzing ? 'spin' : ''} size={16} /> {recent.analyzing
+            {mode === 'live' && <button className="button primary" disabled={checking || disconnected} onClick={() => void runCheck()}>
+              <RefreshCw className={checking && !recent.analyzing ? 'spin' : ''} size={16} /> {checking && recent.analyzing
                 ? page === 'sources' ? 'Collection complete' : 'Generating analysis…' : checking ? 'Checking sources…' : 'Check now'}
             </button>}
           </header>
@@ -685,12 +718,12 @@ function App() {
                 </div>
                 {mode === 'replay' ? <div className="replay-actions">
                   <MonthPicker label="Replay month" month={replayMonth} months={recent.replayMonths} onMonth={chooseReplayMonth} />
-                  <button className="button secondary" type="button" disabled={!replayMonth || selectedReplay?.loading}
+                  <button className="button secondary" type="button" disabled={disconnected || !replayMonth || selectedReplay?.loading}
                     onClick={() => void loadReplayMonth(replayMonth, true)}><Play size={15} /> Run replay</button>
                 </div> : <span className="muted toolbar-meta">Checks every 5 minutes</span>}
           </div>
-          {mode === 'replay' && (selectedReplay?.error ? <p className="notice" role="alert">
-            Could not load {monthLabel(replayMonth)}. {selectedReplay.error}</p>
+          {mode === 'replay' && (selectedReplay?.error && !(selectedReplay.error instanceof ServerUnavailable) ? <p className="notice" role="alert">
+            Could not load {monthLabel(replayMonth)}. {selectedReplay.error.message}</p>
             : <p className="replay-status" role="status">{selectedReplay?.loading || !replayData?.loaded
               ? replayMonth ? 'Loading official archives for ' + monthLabel(replayMonth) + '…' : 'Loading archive months…'
               : monthLabel(replayMonth) + ' archive ready'}</p>)}

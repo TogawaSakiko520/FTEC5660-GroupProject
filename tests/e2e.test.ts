@@ -247,6 +247,19 @@ test('downloads October flashes and the monthly review as soon as their inputs a
     await page.reload();
     await page.getByRole('button', { name: 'Live releases' }).click();
     await priceRow.getByText('Verified data', { exact: true }).waitFor();
+    const releaseRequest = '**/api/releases?mode=live';
+    const connectionNotice = page.getByRole('alert').filter({ hasText: 'Run npm start in the project folder.' });
+    const checkNow = page.getByRole('button', { name: 'Check now', exact: true });
+    await page.route(releaseRequest, (route) => route.abort());
+    try {
+      await connectionNotice.waitFor();
+      assert.ok(await checkNow.isDisabled());
+      await priceRow.getByText('Verified data', { exact: true }).waitFor();
+    } finally {
+      await page.unroute(releaseRequest);
+    }
+    await connectionNotice.waitFor({ state: 'hidden' });
+    assert.ok(await checkNow.isEnabled());
     const liveMonth = page.getByRole('combobox', { name: 'Report month' });
     await page.getByRole('button', { name: 'Older month' }).click();
     assert.equal(await liveMonth.inputValue(), '2026-09');

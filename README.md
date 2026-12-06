@@ -18,7 +18,7 @@ npm run setup
 
 Setup creates and starts PostgreSQL inside this checkout, configures `.env`, installs dependencies and the Chromium runtime for PDFs, builds the app, and starts the website. It reuses an existing `DATABASE_URL` or `CHROMIUM_EXECUTABLE_PATH` if you have configured one. If you supply a database from outside the workspace, start it before running the app.
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000/) and keep the terminal running. Select **Historical replay** to see archived reports. To enable live analysis on a new checkout, enter your `DEEPSEEK_API_KEY` in `.env` and restart. Live reports use `deepseek-flash` by default.
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000/) after setup prints the address. Select **Historical replay** to see archived reports. To enable live analysis on a new checkout, enter your `DEEPSEEK_API_KEY` in `.env` and restart. Live reports use `deepseek-flash` by default.
 
 ### Daily start and demo restart
 
@@ -28,11 +28,9 @@ After setup, use the standard start command.
 npm start
 ```
 
-This starts the checkout's PostgreSQL if it has stopped, then serves the website at the same address. Use the same command after a reboot.
+This starts the checkout's PostgreSQL if needed, then runs the website in the background. You can close the terminal once the address appears. Starting again shows the address of the existing server.
 
-1. Press **Ctrl+C** in the terminal running Macro Note.
-2. In the same project directory, run `npm start` again.
-3. Once the terminal prints the listening address, refresh [http://127.0.0.1:3000](http://127.0.0.1:3000/) and select your report.
+If the page loses its connection during a demo, run `npm start` again from the project directory. The open page reconnects automatically. To restart a running server after editing `.env` or rebuilding the app, run `npm stop` and then `npm start`. If startup fails, check `.local/app.log`.
 
 Saved reports, approvals and publication history stay in PostgreSQL. Keep the same `.env` and `.local` directory to open them after restarting. To show a specific saved version, select it in **Publication history**. If an official source is unavailable during a demo, use **Historical replay** to work from the saved snapshots.
 
