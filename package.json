@@ -5,7 +5,10 @@
   "type": "module",
   "engines": { "node": ">=24" },
   "scripts": {
+    "setup": "node scripts/workspace.mjs --setup",
+    "predev": "node scripts/workspace.mjs",
     "dev": "node --env-file-if-exists=.env --watch --import tsx src/server/index.ts --dev",
+    "prestart": "node scripts/workspace.mjs",
     "start": "node --env-file-if-exists=.env --import tsx src/server/index.ts",
     "build": "tsc --noEmit && vite build",
     "db:migrate": "node --env-file-if-exists=.env --import tsx src/server/migrate.ts",

@@ -2,6 +2,44 @@
 
 A local TypeScript research agent that turns Chinese economic releases and market benchmarks into downloadable English research packages. The app validates readings, computes spreads and saves its analysis alongside the original evidence.
 
+## Quick start
+
+You need Node.js 24 or newer with npm, and PostgreSQL 16 or newer. On macOS with Homebrew, run the following command to install them.
+
+```bash
+brew install node postgresql@16
+```
+
+For a new checkout, run this command from the project directory.
+
+```bash
+npm run setup
+```
+
+Setup creates and starts PostgreSQL inside this checkout, configures `.env`, installs dependencies and the Chromium runtime for PDFs, builds the app, and starts the website. It reuses an existing `DATABASE_URL` or `CHROMIUM_EXECUTABLE_PATH` if you have configured one. If you supply a database from outside the workspace, start it before running the app.
+
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000/) and keep the terminal running. Select **Historical replay** to see archived reports. To enable live analysis on a new checkout, enter your `DEEPSEEK_API_KEY` in `.env` and restart. Live reports use `deepseek-flash` by default.
+
+### Daily start and demo restart
+
+After setup, use the standard start command.
+
+```bash
+npm start
+```
+
+This starts the checkout's PostgreSQL if it has stopped, then serves the website at the same address. Use the same command after a reboot.
+
+1. Press **Ctrl+C** in the terminal running Macro Note.
+2. In the same project directory, run `npm start` again.
+3. Once the terminal prints the listening address, refresh [http://127.0.0.1:3000](http://127.0.0.1:3000/) and select your report.
+
+Saved reports, approvals and publication history stay in PostgreSQL. Keep the same `.env` and `.local` directory to open them after restarting. To show a specific saved version, select it in **Publication history**. If an official source is unavailable during a demo, use **Historical replay** to work from the saved snapshots.
+
+The server applies database migrations at startup. Run `npm run build` again after pulling changes to the web app, or use `npm run dev` while developing. For an existing PostgreSQL server, see [`.env.example`](.env.example) for the database settings. Keep `.env` private.
+
+## Reports
+
 | Note | Calculation |
 | --- | --- |
 | China Price Flash | National industrial producer output prices, YoY, minus national consumer prices, YoY |
@@ -9,35 +47,6 @@ A local TypeScript research agent that turns Chinese economic releases and marke
 | China Macro Monthly Review | Activity, fiscal, FX, money, credit and price readings for the reporting month, with market context when available |
 
 The two flashes show the spread in percentage points, the comparable previous-month change and a six-month trend. The review shows the reporting period, basis, unit and source date for each reading.
-
-## Local setup
-
-Use Node.js 24, npm and PostgreSQL 16 or newer.
-
-1. Start PostgreSQL and create an application database and a separate test database. For a standard local PostgreSQL installation:
-
-   ```bash
-   createdb china_macro_flash
-   createdb china_macro_flash_test
-   ```
-
-2. Set `DATABASE_URL`, `TEST_DATABASE_URL` and `DEEPSEEK_API_KEY` in `.env` using `.env.example` as a reference. Live reports call `deepseek-flash` by default. Keep this file private.
-3. Install dependencies and the Chromium runtime, then build and start the app.
-
-   ```bash
-   npm ci
-   npx playwright install chromium
-   npm run build
-   npm start
-   ```
-
-Open **http://127.0.0.1:3000**. The server applies pending migrations at startup; `npm run db:migrate` runs the same migrations directly. Use `npm run dev` for development. Specify `PORT` to change the port or `CHROMIUM_EXECUTABLE_PATH` to use a compatible Chromium installation.
-
-If this checkout is configured to use an existing workspace-local cluster under `.local/postgres`, restart that cluster after a reboot from the project directory:
-
-```bash
-pg_ctl -D .local/postgres -l .local/postgres.log -o "-h '' -k '$PWD/.local' -p 55432" start
-```
 
 ## Workflow
 
@@ -70,6 +79,8 @@ Use the running application's `PORT` if it differs from 3000. The command calls 
 - Onshore USD/CNY spot uses the 16:30 close.
 
 ## Verification
+
+First-time setup creates a separate test database. For an externally managed PostgreSQL server, create a test database ending in `_test` and set `TEST_DATABASE_URL` in `.env`.
 
 ```bash
 npm test
