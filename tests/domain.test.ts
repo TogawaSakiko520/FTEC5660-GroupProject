@@ -8,7 +8,7 @@ import { researchInterpretation, reviewAttribution } from '../src/server/researc
 import { parseMarket } from '../src/server/macro-market.ts';
 import { loadMacroReplay, MacroCrawler } from '../src/server/macro-crawler.ts';
 import { parseMacroArticle } from '../src/server/macro-sources.ts';
-import { discoverSource, OfficialCheck, OfficialFetchError, withPublisherRequest } from '../src/server/sources.ts';
+import { discoverSource, fetchOfficial, OfficialCheck, OfficialFetchError, withPublisherRequest } from '../src/server/sources.ts';
 import { collectionScope } from '../src/server/workflow.ts';
 
 test('shares an official request and gives transient failures one retry per check', async () => {
@@ -31,6 +31,17 @@ test('shares an official request and gives transient failures one retry per chec
   await assert.rejects(unavailable.read(url, 'NBS'), /Timed out again/);
   await assert.rejects(unavailable.read(url, 'NBS'), /Timed out again/);
   assert.equal(failed, 2);
+});
+
+test('reports official connection timeouts and DNS failures as distinct retryable source issues', async (context) => {
+  const codes = ['UND_ERR_CONNECT_TIMEOUT', 'EAI_AGAIN'];
+  context.mock.method(globalThis, 'fetch', async () => {
+    throw new TypeError('fetch failed', { cause: { code: codes.shift() } });
+  });
+  const read = () => fetchOfficial('https://www.stats.gov.cn/sj/zxfb/', 'NBS');
+  for (const message of ['Connecting to the official site timed out.', 'The official hostname could not be resolved.']) {
+    await assert.rejects(read, (error) => error instanceof OfficialFetchError && error.temporary && error.message === message);
+  }
 });
 
 test('treats an official index navigation link as navigation and reads the actual announcement', async () => {

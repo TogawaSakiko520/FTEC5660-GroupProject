@@ -199,6 +199,13 @@ export function fetchOfficial(url: string, publisher: Publisher, timeout = 12_00
         throw new OfficialFetchError('The official request timed out.', true);
       }
       if (error instanceof TypeError && error.message === 'fetch failed') {
+        const code = (error.cause as NodeJS.ErrnoException | undefined)?.code;
+        if (code === 'UND_ERR_CONNECT_TIMEOUT' || code === 'ETIMEDOUT') {
+          throw new OfficialFetchError('Connecting to the official site timed out.', true);
+        }
+        if (code === 'ENOTFOUND' || code === 'EAI_AGAIN') {
+          throw new OfficialFetchError('The official hostname could not be resolved.', true);
+        }
         throw new OfficialFetchError('The official request could not connect.', true);
       }
       throw error;
